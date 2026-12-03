@@ -111,16 +111,20 @@ class LocalProxyServer(
         updateUserAgent(userAgent)
     }
 
-    fun setWebReceiverMedia(url: String, title: String) {
-        receiverMediaUrl = url
+    fun setWatchMedia(originalVideoUrl: String, referer: String, title: String, isHls: Boolean) {
+        if (referer.isNotBlank()) {
+            refererMap[originalVideoUrl] = referer
+        }
+        val proxiedUrl = buildProxyUrl(originalVideoUrl, referer)
+        receiverMediaUrl = proxiedUrl
         receiverMediaTitle = title
-        receiverIsHls = url.lowercase().contains(".m3u8")
+        receiverIsHls = isHls || originalVideoUrl.lowercase().contains(".m3u8")
         lastCommand = ""
         lastCommandValue = 0.0
         playbackIdCounter.incrementAndGet()
     }
 
-    fun sendWebReceiverCommand(command: String, value: Double = 0.0) {
+    fun sendWatchCommand(command: String, value: Double = 0.0) {
         if (command == "stop") {
             receiverMediaUrl = ""
             receiverMediaTitle = ""
@@ -130,7 +134,7 @@ class LocalProxyServer(
         commandSeqCounter.incrementAndGet()
     }
 
-    fun getReceiverUrl(): String = "http://${getLocalIpAddress()}:$port"
+    fun getWatchUrl(): String = "http://${getLocalIpAddress()}:$port/watch"
 
     fun buildProxyUrl(targetUrl: String, referer: String?): String {
         val base = "http://${getLocalIpAddress()}:$port/proxy"
@@ -215,12 +219,7 @@ class LocalProxyServer(
             }
 
             if (method == "OPTIONS") {
-                sendSimpleResponse(
-                    output = output,
-                    status = "204 No Content",
-                    contentType = "text/plain",
-                    body = ByteArray(0)
-                )
+                sendSimpleResponse(output, "204 No Content", "text/plain", ByteArray(0))
                 return
             }
 
@@ -228,8 +227,8 @@ class LocalProxyServer(
             val query = fullTarget.substringAfter('?', "")
 
             when (path) {
-                "/" -> {
-                    val html = buildWebReceiverHtml().toByteArray(StandardCharsets.UTF_8)
+                "/", "/watch" -> {
+                    val html = buildWatchHtml().toByteArray(StandardCharsets.UTF_8)
                     sendSimpleResponse(
                         output = output,
                         status = "200 OK",
@@ -249,12 +248,7 @@ class LocalProxyServer(
                         put("command", lastCommand)
                         put("commandValue", lastCommandValue)
                     }.toString().toByteArray(StandardCharsets.UTF_8)
-                    sendSimpleResponse(
-                        output = output,
-                        status = "200 OK",
-                        contentType = "application/json; charset=utf-8",
-                        body = json
-                    )
+                    sendSimpleResponse(output, "200 OK", "application/json; charset=utf-8", json)
                 }
 
                 "/proxy" -> {
@@ -262,10 +256,10 @@ class LocalProxyServer(
                     val targetUrl = params["url"]
                     if (targetUrl.isNullOrBlank()) {
                         sendSimpleResponse(
-                            output = output,
-                            status = "400 Bad Request",
-                            contentType = "text/plain; charset=utf-8",
-                            body = "Missing url parameter".toByteArray(StandardCharsets.UTF_8)
+                            output,
+                            "400 Bad Request",
+                            "text/plain; charset=utf-8",
+                            "Missing url parameter".toByteArray(StandardCharsets.UTF_8)
                         )
                         return
                     }
@@ -281,10 +275,10 @@ class LocalProxyServer(
 
                 else -> {
                     sendSimpleResponse(
-                        output = output,
-                        status = "404 Not Found",
-                        contentType = "text/plain; charset=utf-8",
-                        body = "Not Found".toByteArray(StandardCharsets.UTF_8)
+                        output,
+                        "404 Not Found",
+                        "text/plain; charset=utf-8",
+                        "Not Found".toByteArray(StandardCharsets.UTF_8)
                     )
                 }
             }
@@ -352,10 +346,10 @@ class LocalProxyServer(
 
             val finalConn = conn ?: run {
                 sendSimpleResponse(
-                    output = output,
-                    status = "502 Bad Gateway",
-                    contentType = "text/plain",
-                    body = "Redirect failed".toByteArray(StandardCharsets.UTF_8)
+                    output,
+                    "502 Bad Gateway",
+                    "text/plain",
+                    "Redirect failed".toByteArray(StandardCharsets.UTF_8)
                 )
                 return
             }
@@ -373,10 +367,10 @@ class LocalProxyServer(
                 val rewritten = rewriteM3u8Playlist(rawPlaylist, currentUrl, referer)
                 val bytes = rewritten.toByteArray(StandardCharsets.UTF_8)
                 sendSimpleResponse(
-                    output = output,
-                    status = "200 OK",
-                    contentType = "application/vnd.apple.mpegurl; charset=utf-8",
-                    body = bytes
+                    output,
+                    "200 OK",
+                    "application/vnd.apple.mpegurl; charset=utf-8",
+                    bytes
                 )
                 return
             }
@@ -515,107 +509,121 @@ class LocalProxyServer(
         output.flush()
     }
 
-    private fun buildWebReceiverHtml(): String {
-        val receiverAddr = getReceiverUrl()
+    private fun buildWatchHtml(): String {
+        val initialUrlJs = JSONObject.quote(receiverMediaUrl)
+        val initialTitleJs = JSONObject.quote(receiverMediaTitle)
+        val initialIsHlsJs = receiverIsHls.toString()
+        val initialPlaybackId = playbackIdCounter.get()
+        val watchAddr = getWatchUrl()
+
         return """
 <!DOCTYPE html>
 <html lang="tr">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Web Video Caster TV Receiver</title>
+  <title>Web Video Caster TV</title>
   <script src="https://cdn.jsdelivr.net/npm/hls.js@1/dist/hls.min.js"></script>
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; }
     html, body {
-      width: 100%; height: 100%; background: #000; color: #fff;
+      width: 100%; height: 100%; background: #000000; color: #ffffff;
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
       overflow: hidden;
     }
-    #player { width: 100vw; height: 100vh; background: #000; object-fit: contain; }
-    #overlay {
+    #player {
+      position: fixed; inset: 0; width: 100vw; height: 100vh;
+      background: #000000; object-fit: contain;
+    }
+    #waiting {
       position: fixed; inset: 0; display: flex; flex-direction: column;
       align-items: center; justify-content: center; text-align: center;
-      background: radial-gradient(circle at center, #1d1433 0%, #09090d 75%);
-      padding: 24px; z-index: 10;
+      background: #000000; padding: 24px; z-index: 10;
     }
-    .badge {
-      background: #6200EE; color: #fff; padding: 6px 14px; border-radius: 999px;
-      font-size: 13px; font-weight: 600; margin-bottom: 16px; letter-spacing: 0.5px;
-    }
-    h1 { font-size: 28px; margin-bottom: 10px; }
-    p { color: #b5b5c3; font-size: 16px; max-width: 520px; line-height: 1.5; }
+    #waiting h1 { font-size: 26px; margin-bottom: 10px; }
+    #waiting p { color: #aaaaaa; font-size: 16px; }
     .addr {
-      margin-top: 18px; padding: 10px 18px; border-radius: 10px;
-      background: rgba(255,255,255,0.08); font-family: monospace; font-size: 18px; color: #03DAC5;
+      margin-top: 16px; padding: 10px 18px; border-radius: 8px;
+      background: #141414; color: #03DAC5; font-family: monospace; font-size: 18px;
     }
-    #titleBar {
-      position: fixed; top: 14px; left: 16px; right: 16px; z-index: 5;
+    #titleToast {
+      position: fixed; top: 18px; left: 22px; right: 22px; z-index: 20;
       pointer-events: none; opacity: 0; transition: opacity 0.3s;
-      text-shadow: 0 2px 6px rgba(0,0,0,0.9); font-size: 18px; font-weight: 600;
+      font-size: 20px; font-weight: 600; text-shadow: 0 2px 8px #000000;
     }
   </style>
 </head>
 <body>
-  <div id="overlay">
-    <div class="badge">WEB VIDEO CASTER PRO • TV RECEIVER</div>
-    <h1>Bağlantı Hazır</h1>
-    <p>Telefon veya tabletinizdeki uygulamadan bir video seçip <strong>Web TV Receiver</strong> seçeneğine dokunun.</p>
-    <div class="addr">$receiverAddr</div>
+  <div id="waiting">
+    <h1>Web Video Caster TV</h1>
+    <p>Telefondan yayın bekleniyor...</p>
+    <div class="addr">$watchAddr</div>
   </div>
-  <div id="titleBar"></div>
-  <video id="player" controls autoplay playsinline></video>
+  <div id="titleToast"></div>
+  <video id="player" autoplay playsinline controls></video>
 
   <script>
     const video = document.getElementById('player');
-    const overlay = document.getElementById('overlay');
-    const titleBar = document.getElementById('titleBar');
+    const waiting = document.getElementById('waiting');
+    const titleToast = document.getElementById('titleToast');
     let hls = null;
-    let lastPlaybackId = -1;
+    let lastPlaybackId = $initialPlaybackId;
     let lastCommandSeq = -1;
 
-    function showTitleBriefly(title) {
+    function showTitle(title) {
       if (!title) return;
-      titleBar.textContent = title;
-      titleBar.style.opacity = '1';
-      setTimeout(() => { titleBar.style.opacity = '0'; }, 4000);
+      titleToast.textContent = title;
+      titleToast.style.opacity = '1';
+      setTimeout(() => { titleToast.style.opacity = '0'; }, 4000);
     }
 
-    function loadMedia(url, title, isHls) {
+    function forceAutoPlay() {
+      const p = video.play();
+      if (p && typeof p.catch === 'function') {
+        p.catch(() => {
+          video.muted = true;
+          video.play().catch(() => {});
+        });
+      }
+    }
+
+    function playStream(url, title, isHls) {
       if (hls) { hls.destroy(); hls = null; }
       if (!url) {
         video.removeAttribute('src');
         video.load();
-        overlay.style.display = 'flex';
+        waiting.style.display = 'flex';
         return;
       }
-      overlay.style.display = 'none';
-      showTitleBriefly(title);
+      waiting.style.display = 'none';
+      showTitle(title);
 
-      if ((isHls || url.toLowerCase().includes('.m3u8')) && window.Hls && Hls.isSupported()) {
-        hls = new Hls();
+      const useHls = isHls || url.toLowerCase().includes('.m3u8');
+      if (useHls && window.Hls && Hls.isSupported()) {
+        hls = new Hls({ enableWorker: true });
         hls.loadSource(url);
         hls.attachMedia(video);
         hls.on(Hls.Events.MANIFEST_PARSED, () => {
-          video.play().catch(() => {});
+          forceAutoPlay();
         });
       } else {
         video.src = url;
-        video.play().catch(() => {});
+        forceAutoPlay();
       }
     }
 
-    function applyCommand(cmd, val) {
+    function handleCommand(cmd, val) {
       if (cmd === 'play') {
-        video.play().catch(() => {});
+        forceAutoPlay();
       } else if (cmd === 'pause') {
         video.pause();
       } else if (cmd === 'seek_delta') {
         video.currentTime = Math.max(0, (video.currentTime || 0) + (val || 0));
       } else if (cmd === 'volume_delta') {
+        video.muted = false;
         video.volume = Math.min(1, Math.max(0, (video.volume || 1) + (val || 0)));
       } else if (cmd === 'stop') {
-        loadMedia('', '', false);
+        playStream('', '', false);
       }
     }
 
@@ -626,17 +634,18 @@ class LocalProxyServer(
         const data = await res.json();
         if (data.playbackId !== lastPlaybackId) {
           lastPlaybackId = data.playbackId;
-          loadMedia(data.url, data.title, data.isHls);
+          playStream(data.url, data.title, data.isHls);
         }
         if (data.commandSeq !== lastCommandSeq) {
           if (lastCommandSeq !== -1) {
-            applyCommand(data.command, data.commandValue);
+            handleCommand(data.command, data.commandValue);
           }
           lastCommandSeq = data.commandSeq;
         }
       } catch (e) {}
     }
 
+    playStream($initialUrlJs, $initialTitleJs, $initialIsHlsJs);
     setInterval(pollStatus, 1000);
     pollStatus();
   </script>

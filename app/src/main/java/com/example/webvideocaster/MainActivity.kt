@@ -57,7 +57,6 @@ import androidx.compose.material.icons.filled.FastForward
 import androidx.compose.material.icons.filled.FastRewind
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
-import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.PlayCircleOutline
@@ -80,11 +79,9 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -133,20 +130,22 @@ data class CapturedVideo(
     val type: String,
     val title: String,
     val referer: String,
-    val sizeOrQuality: String = "Ölçülüyor..."
+    val isHls: Boolean,
+    val sizeBytes: Long = -1L,
+    val sizeOrQuality: String = "Ölçülüyor...",
+    val isShortAd: Boolean = false
 )
 
 enum class CastTargetType {
     CHROMECAST,
-    DLNA,
-    WEB_RECEIVER
+    LG_WATCH,
+    DLNA_WATCH
 }
 
 data class ActiveCastState(
     val targetType: CastTargetType,
     val deviceName: String,
     val videoTitle: String,
-    val videoUrl: String,
     val isPlaying: Boolean = true,
     val dlnaDevice: DlnaDevice? = null
 )
@@ -176,8 +175,7 @@ fun WebVideoCasterApp() {
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
     ) { result ->
-        val deniedCount = result.values.count { !it }
-        if (deniedCount > 0) {
+        if (result.values.any { !it }) {
             Toast.makeText(
                 context,
                 "Yerel TV keşfi için konum / yakındaki cihaz izinleri gereklidir.",
@@ -222,96 +220,57 @@ fun WebVideoCasterApp() {
 
     val capturedVideos = remember { mutableStateListOf<CapturedVideo>() }
     var isVideoPanelExpanded by remember { mutableStateOf(false) }
-
-    var selectedVideoForAction by remember { mutableStateOf<CapturedVideo?>(null) }
-    var useProxyRouting by remember { mutableStateOf(true) }
     var playingOnPhoneVideo by remember { mutableStateOf<CapturedVideo?>(null) }
 
-    var showTvDiscoveryDialog by remember { mutableStateOf(false) }
-    var isScanningDlna by remember { mutableStateOf(false) }
-    val dlnaDevices = remember { mutableStateListOf<DlnaDevice>() }
-    var pendingDlnaCastRequest by remember { mutableStateOf<Pair<CapturedVideo, String>?>(null) }
+    var showTvPickerDialog by remember { mutableStateOf(false) }
+    var isScanningTvs by remember { mutableStateOf(false) }
+    var isCastingNow by remember { mutableStateOf(false) }
+    val discoveredTvs = remember { mutableStateListOf<DlnaDevice>() }
+    var preferredTv by remember { mutableStateOf<DlnaDevice?>(null) }
+    var pendingVideoForTv by remember { mutableStateOf<CapturedVideo?>(null) }
 
     var castContext by remember { mutableStateOf<CastContext?>(null) }
-    var mediaRouteButtonRef by remember { mutableStateOf<MediaRouteButton?>(null) }
-    var pendingChromecastVideo by remember { mutableStateOf<Pair<String, String>?>(null) }
-    var isChromecastConnected by remember { mutableStateOf(false) }
-
     var activeCastState by remember { mutableStateOf<ActiveCastState?>(null) }
     var isRemoteExpanded by remember { mutableStateOf(true) }
 
-    fun scanDlnaTvs() {
-        if (isScanningDlna) return
-        isScanningDlna = true
-        coroutineScope.launch {
-            val found = dlnaManager.discoverDevices(3500L)
-            dlnaDevices.clear()
-            dlnaDevices.addAll(found)
-            isScanningDlna = false
+    val mainVideo = selectMainVideo(capturedVideos)
+
+    LaunchedEffect(Unit) {
+        val found = dlnaManager.discoverDevices(3000L)
+        discoveredTvs.clear()
+        discoveredTvs.addAll(found)
+        if (preferredTv == null) {
+            preferredTv = found.firstOrNull { it.isLgWebOs } ?: found.firstOrNull()
         }
     }
 
     DisposableEffect(Unit) {
         val executor = Executors.newSingleThreadExecutor()
         var sessionListener: SessionManagerListener<CastSession>? = null
-
         try {
             CastContext.getSharedInstance(context, executor)
                 .addOnSuccessListener { ctx ->
                     castContext = ctx
-                    isChromecastConnected = ctx.sessionManager.currentCastSession?.isConnected == true
-
                     val listener = object : SessionManagerListener<CastSession> {
                         override fun onSessionStarting(session: CastSession) {}
-                        override fun onSessionStarted(session: CastSession, sessionId: String) {
-                            isChromecastConnected = true
-                            pendingChromecastVideo?.let { (streamUrl, title) ->
-                                val ok = castVideoToChromecast(context, session, streamUrl, title)
-                                if (ok) {
-                                    activeCastState = ActiveCastState(
-                                        targetType = CastTargetType.CHROMECAST,
-                                        deviceName = session.castDevice?.friendlyName ?: "Chromecast",
-                                        videoTitle = title,
-                                        videoUrl = streamUrl,
-                                        isPlaying = true
-                                    )
-                                    isRemoteExpanded = true
-                                }
-                                pendingChromecastVideo = null
-                            }
-                        }
-
-                        override fun onSessionStartFailed(session: CastSession, error: Int) {
-                            isChromecastConnected = false
-                        }
-
+                        override fun onSessionStarted(session: CastSession, sessionId: String) {}
+                        override fun onSessionStartFailed(session: CastSession, error: Int) {}
                         override fun onSessionEnding(session: CastSession) {}
                         override fun onSessionEnded(session: CastSession, error: Int) {
-                            isChromecastConnected = false
                             if (activeCastState?.targetType == CastTargetType.CHROMECAST) {
                                 activeCastState = null
                             }
                         }
-
                         override fun onSessionResuming(session: CastSession, sessionId: String) {}
-                        override fun onSessionResumed(session: CastSession, wasSuspended: Boolean) {
-                            isChromecastConnected = true
-                        }
-
-                        override fun onSessionResumeFailed(session: CastSession, error: Int) {
-                            isChromecastConnected = false
-                        }
-
-                        override fun onSessionSuspended(session: CastSession, reason: Int) {
-                            isChromecastConnected = false
-                        }
+                        override fun onSessionResumed(session: CastSession, wasSuspended: Boolean) {}
+                        override fun onSessionResumeFailed(session: CastSession, error: Int) {}
+                        override fun onSessionSuspended(session: CastSession, reason: Int) {}
                     }
                     sessionListener = listener
                     ctx.sessionManager.addSessionManagerListener(listener, CastSession::class.java)
                 }
         } catch (_: Exception) {
         }
-
         onDispose {
             sessionListener?.let { listener ->
                 castContext?.sessionManager?.removeSessionManagerListener(
@@ -340,33 +299,32 @@ fun WebVideoCasterApp() {
         focusManager.clearFocus()
     }
 
-    fun resolvePlayableUrl(video: CapturedVideo): String {
-        proxyServer.registerVideoContext(
-            videoUrl = video.url,
-            referer = video.referer,
-            userAgent = currentUserAgent
-        )
-        return if (useProxyRouting) {
-            proxyServer.buildProxyUrl(video.url, video.referer)
-        } else {
-            video.url
-        }
-    }
+    fun launchWatchOnTv(device: DlnaDevice, video: CapturedVideo) {
+        preferredTv = device
+        proxyServer.registerVideoContext(video.url, video.referer, currentUserAgent)
+        proxyServer.setWatchMedia(video.url, video.referer, video.title, video.isHls)
+        val watchUrl = proxyServer.getWatchUrl()
 
-    fun startDlnaPlayback(device: DlnaDevice, video: CapturedVideo, streamUrl: String) {
+        isCastingNow = true
         coroutineScope.launch {
             Toast.makeText(
                 context,
-                "${device.friendlyName} cihazına gönderiliyor...",
+                "${device.friendlyName} üzerinde oynatılıyor...",
                 Toast.LENGTH_SHORT
             ).show()
-            val result = dlnaManager.castVideo(device, streamUrl, video.title)
+
+            val result = if (device.isLgWebOs) {
+                dlnaManager.castWatchPageToLgTv(device, watchUrl)
+            } else {
+                dlnaManager.castVideo(device, watchUrl, video.title)
+            }
+
+            isCastingNow = false
             if (result.isSuccess) {
                 activeCastState = ActiveCastState(
-                    targetType = CastTargetType.DLNA,
+                    targetType = if (device.isLgWebOs) CastTargetType.LG_WATCH else CastTargetType.DLNA_WATCH,
                     deviceName = device.friendlyName,
                     videoTitle = video.title,
-                    videoUrl = streamUrl,
                     isPlaying = true,
                     dlnaDevice = device
                 )
@@ -374,9 +332,58 @@ fun WebVideoCasterApp() {
             } else {
                 Toast.makeText(
                     context,
-                    "DLNA Hatası: ${result.exceptionOrNull()?.message ?: "Bağlantı kurulamadı"}",
+                    result.exceptionOrNull()?.message ?: "TV'ye bağlanılamadı",
                     Toast.LENGTH_LONG
                 ).show()
+            }
+        }
+    }
+
+    fun castMainVideoDirectly(video: CapturedVideo) {
+        val chromecastSession = castContext?.sessionManager?.currentCastSession
+        if (chromecastSession != null && chromecastSession.isConnected) {
+            proxyServer.registerVideoContext(video.url, video.referer, currentUserAgent)
+            val proxiedUrl = proxyServer.buildProxyUrl(video.url, video.referer)
+            if (castVideoToChromecast(context, chromecastSession, proxiedUrl, video.title)) {
+                activeCastState = ActiveCastState(
+                    targetType = CastTargetType.CHROMECAST,
+                    deviceName = chromecastSession.castDevice?.friendlyName ?: "Chromecast",
+                    videoTitle = video.title,
+                    isPlaying = true
+                )
+                isRemoteExpanded = true
+                return
+            }
+        }
+
+        val readyTv = preferredTv ?: discoveredTvs.firstOrNull { it.isLgWebOs }
+        if (readyTv != null) {
+            launchWatchOnTv(readyTv, video)
+            return
+        }
+
+        pendingVideoForTv = video
+        isScanningTvs = true
+        coroutineScope.launch {
+            Toast.makeText(context, "TV aranıyor...", Toast.LENGTH_SHORT).show()
+            val found = dlnaManager.discoverDevices(3500L)
+            discoveredTvs.clear()
+            discoveredTvs.addAll(found)
+            isScanningTvs = false
+
+            val lgTv = found.firstOrNull { it.isLgWebOs }
+            when {
+                lgTv != null -> {
+                    pendingVideoForTv = null
+                    launchWatchOnTv(lgTv, video)
+                }
+                found.size == 1 -> {
+                    pendingVideoForTv = null
+                    launchWatchOnTv(found.first(), video)
+                }
+                else -> {
+                    showTvPickerDialog = true
+                }
             }
         }
     }
@@ -400,10 +407,7 @@ fun WebVideoCasterApp() {
                         enabled = canGoBack,
                         modifier = Modifier.size(34.dp)
                     ) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                            contentDescription = "Geri"
-                        )
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Geri")
                     }
 
                     IconButton(
@@ -411,10 +415,7 @@ fun WebVideoCasterApp() {
                         enabled = canGoForward,
                         modifier = Modifier.size(34.dp)
                     ) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Filled.ArrowForward,
-                            contentDescription = "İleri"
-                        )
+                        Icon(Icons.AutoMirrored.Filled.ArrowForward, contentDescription = "İleri")
                     }
 
                     OutlinedTextField(
@@ -426,9 +427,7 @@ fun WebVideoCasterApp() {
                             keyboardType = KeyboardType.Uri,
                             imeAction = ImeAction.Go
                         ),
-                        keyboardActions = KeyboardActions(
-                            onGo = { loadUrlInWebView(urlInput) }
-                        ),
+                        keyboardActions = KeyboardActions(onGo = { loadUrlInWebView(urlInput) }),
                         trailingIcon = {
                             IconButton(
                                 onClick = {
@@ -436,10 +435,7 @@ fun WebVideoCasterApp() {
                                     else loadUrlInWebView(urlInput)
                                 }
                             ) {
-                                Icon(
-                                    imageVector = Icons.Default.Refresh,
-                                    contentDescription = "Git / Yenile"
-                                )
+                                Icon(Icons.Default.Refresh, contentDescription = "Git / Yenile")
                             }
                         },
                         modifier = Modifier
@@ -454,8 +450,7 @@ fun WebVideoCasterApp() {
                                 adBlockEnabled = !adBlockEnabled
                                 Toast.makeText(
                                     context,
-                                    if (adBlockEnabled) "Reklam ve Pop-up Kalkanı Açık"
-                                    else "Reklam Kalkanı Kapalı",
+                                    if (adBlockEnabled) "Reklam Kalkanı Açık" else "Reklam Kalkanı Kapalı",
                                     Toast.LENGTH_SHORT
                                 ).show()
                             },
@@ -474,8 +469,7 @@ fun WebVideoCasterApp() {
                                 modifier = Modifier.padding(top = 2.dp, end = 2.dp)
                             ) {
                                 Text(
-                                    text = if (blockedPopupCount > 99) "99+"
-                                    else blockedPopupCount.toString(),
+                                    text = if (blockedPopupCount > 99) "99+" else blockedPopupCount.toString(),
                                     style = MaterialTheme.typography.labelSmall
                                 )
                             }
@@ -484,17 +478,25 @@ fun WebVideoCasterApp() {
 
                     IconButton(
                         onClick = {
-                            pendingDlnaCastRequest = null
-                            showTvDiscoveryDialog = true
-                            scanDlnaTvs()
+                            pendingVideoForTv = mainVideo
+                            showTvPickerDialog = true
+                            isScanningTvs = true
+                            coroutineScope.launch {
+                                val found = dlnaManager.discoverDevices(3500L)
+                                discoveredTvs.clear()
+                                discoveredTvs.addAll(found)
+                                isScanningTvs = false
+                            }
                         },
                         modifier = Modifier.size(36.dp)
                     ) {
                         Icon(
                             imageVector = Icons.Default.Tv,
-                            contentDescription = "TV Keşfet (DLNA / Web)",
-                            tint = if (dlnaDevices.isNotEmpty()) MaterialTheme.colorScheme.primary
-                            else MaterialTheme.colorScheme.onSurface
+                            contentDescription = "TV Seç",
+                            tint = if (preferredTv != null || discoveredTvs.isNotEmpty())
+                                MaterialTheme.colorScheme.primary
+                            else
+                                MaterialTheme.colorScheme.onSurface
                         )
                     }
 
@@ -502,7 +504,6 @@ fun WebVideoCasterApp() {
                         factory = { ctx ->
                             MediaRouteButton(ctx).apply {
                                 CastButtonFactory.setUpMediaRouteButton(ctx.applicationContext, this)
-                                mediaRouteButtonRef = this
                             }
                         },
                         modifier = Modifier.size(36.dp)
@@ -523,6 +524,59 @@ fun WebVideoCasterApp() {
         },
         bottomBar = {
             Column(modifier = Modifier.fillMaxWidth()) {
+                mainVideo?.let { video ->
+                    Surface(
+                        color = MaterialTheme.colorScheme.surface,
+                        shadowElevation = 8.dp,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Button(
+                            onClick = { castMainVideoDirectly(video) },
+                            enabled = !isScanningTvs && !isCastingNow,
+                            shape = RoundedCornerShape(12.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = Color(0xFF6200EE),
+                                contentColor = Color.White
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 8.dp)
+                                .height(52.dp)
+                        ) {
+                            if (isScanningTvs || isCastingNow) {
+                                CircularProgressIndicator(
+                                    color = Color.White,
+                                    strokeWidth = 2.dp,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Spacer(modifier = Modifier.width(10.dp))
+                                Text(
+                                    text = if (isScanningTvs) "TV Aranıyor..." else "TV'ye Gönderiliyor...",
+                                    fontWeight = FontWeight.Bold
+                                )
+                            } else {
+                                Icon(Icons.Default.Tv, contentDescription = null)
+                                Spacer(modifier = Modifier.width(10.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "TV'ye Yayınla",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                    Text(
+                                        text = "${video.type} • ${video.sizeOrQuality} • ${video.title}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        color = Color(0xFFE0D4FC)
+                                    )
+                                }
+                                Icon(Icons.Default.PlayArrow, contentDescription = null)
+                            }
+                        }
+                    }
+                }
+
                 activeCastState?.let { castState ->
                     Surface(
                         color = Color(0xFF1A1625),
@@ -569,296 +623,127 @@ fun WebVideoCasterApp() {
                                             Icons.Default.KeyboardArrowDown
                                         else
                                             Icons.Default.KeyboardArrowUp,
-                                        contentDescription = "Kumandayı Aç/Kapat",
+                                        contentDescription = "Kumanda",
                                         tint = Color.White
                                     )
                                 }
                             }
 
                             AnimatedVisibility(visible = isRemoteExpanded) {
-                                Column {
-                                    Spacer(modifier = Modifier.height(8.dp))
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.SpaceEvenly,
-                                        verticalAlignment = Alignment.CenterVertically
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(top = 8.dp),
+                                    horizontalArrangement = Arrangement.SpaceEvenly,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    FilledTonalIconButton(
+                                        onClick = {
+                                            if (castState.targetType == CastTargetType.CHROMECAST) {
+                                                val rmc = castContext?.sessionManager?.currentCastSession?.remoteMediaClient
+                                                if (rmc != null) {
+                                                    val pos = (rmc.approximateStreamPosition - 15000L).coerceAtLeast(0L)
+                                                    rmc.seek(MediaSeekOptions.Builder().setPosition(pos).build())
+                                                }
+                                            } else {
+                                                proxyServer.sendWatchCommand("seek_delta", -15.0)
+                                            }
+                                        }
                                     ) {
-                                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                            FilledTonalIconButton(
-                                                onClick = {
-                                                    when (castState.targetType) {
-                                                        CastTargetType.CHROMECAST -> {
-                                                            val rmc =
-                                                                castContext?.sessionManager?.currentCastSession?.remoteMediaClient
-                                                            if (rmc != null) {
-                                                                val pos =
-                                                                    (rmc.approximateStreamPosition - 15000L).coerceAtLeast(
-                                                                        0L
-                                                                    )
-                                                                rmc.seek(
-                                                                    MediaSeekOptions.Builder()
-                                                                        .setPosition(pos).build()
-                                                                )
-                                                            }
-                                                        }
+                                        Icon(Icons.Default.FastRewind, "15 sn Geri")
+                                    }
 
-                                                        CastTargetType.DLNA -> {
-                                                            castState.dlnaDevice?.let { dev ->
-                                                                coroutineScope.launch {
-                                                                    dlnaManager.seekDelta(dev, -15)
-                                                                }
-                                                            }
-                                                        }
+                                    FilledTonalIconButton(
+                                        onClick = {
+                                            val next = !castState.isPlaying
+                                            activeCastState = castState.copy(isPlaying = next)
+                                            if (castState.targetType == CastTargetType.CHROMECAST) {
+                                                val rmc = castContext?.sessionManager?.currentCastSession?.remoteMediaClient
+                                                if (next) rmc?.play() else rmc?.pause()
+                                            } else {
+                                                proxyServer.sendWatchCommand(if (next) "play" else "pause")
+                                            }
+                                        },
+                                        colors = IconButtonDefaults.filledTonalIconButtonColors(
+                                            containerColor = Color(0xFF6200EE),
+                                            contentColor = Color.White
+                                        ),
+                                        modifier = Modifier.size(46.dp)
+                                    ) {
+                                        Icon(
+                                            if (castState.isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                                            "Oynat/Duraklat"
+                                        )
+                                    }
 
-                                                        CastTargetType.WEB_RECEIVER -> {
-                                                            proxyServer.sendWebReceiverCommand(
-                                                                "seek_delta",
-                                                                -15.0
-                                                            )
-                                                        }
-                                                    }
+                                    FilledTonalIconButton(
+                                        onClick = {
+                                            if (castState.targetType == CastTargetType.CHROMECAST) {
+                                                val rmc = castContext?.sessionManager?.currentCastSession?.remoteMediaClient
+                                                if (rmc != null) {
+                                                    val pos = rmc.approximateStreamPosition + 15000L
+                                                    rmc.seek(MediaSeekOptions.Builder().setPosition(pos).build())
                                                 }
-                                            ) {
-                                                Icon(Icons.Default.FastRewind, "15 sn Geri")
+                                            } else {
+                                                proxyServer.sendWatchCommand("seek_delta", 15.0)
                                             }
-                                            Text(
-                                                "-15 sn",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = Color(0xFFCCCCCC)
-                                            )
                                         }
+                                    ) {
+                                        Icon(Icons.Default.FastForward, "15 sn İleri")
+                                    }
 
-                                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                            FilledTonalIconButton(
-                                                onClick = {
-                                                    val nextPlaying = !castState.isPlaying
-                                                    activeCastState =
-                                                        castState.copy(isPlaying = nextPlaying)
-                                                    when (castState.targetType) {
-                                                        CastTargetType.CHROMECAST -> {
-                                                            val rmc =
-                                                                castContext?.sessionManager?.currentCastSession?.remoteMediaClient
-                                                            if (nextPlaying) rmc?.play() else rmc?.pause()
-                                                        }
-
-                                                        CastTargetType.DLNA -> {
-                                                            castState.dlnaDevice?.let { dev ->
-                                                                coroutineScope.launch {
-                                                                    if (nextPlaying) dlnaManager.play(
-                                                                        dev
-                                                                    )
-                                                                    else dlnaManager.pause(dev)
-                                                                }
-                                                            }
-                                                        }
-
-                                                        CastTargetType.WEB_RECEIVER -> {
-                                                            proxyServer.sendWebReceiverCommand(
-                                                                if (nextPlaying) "play" else "pause"
-                                                            )
-                                                        }
+                                    FilledTonalIconButton(
+                                        onClick = {
+                                            if (castState.targetType == CastTargetType.CHROMECAST) {
+                                                val session = castContext?.sessionManager?.currentCastSession
+                                                try {
+                                                    if (session != null) {
+                                                        session.volume = (session.volume - 0.1).coerceIn(0.0, 1.0)
                                                     }
-                                                },
-                                                colors = IconButtonDefaults.filledTonalIconButtonColors(
-                                                    containerColor = Color(0xFF6200EE),
-                                                    contentColor = Color.White
-                                                ),
-                                                modifier = Modifier.size(48.dp)
-                                            ) {
-                                                Icon(
-                                                    imageVector = if (castState.isPlaying) Icons.Default.Pause
-                                                    else Icons.Default.PlayArrow,
-                                                    contentDescription = "Oynat/Duraklat"
-                                                )
-                                            }
-                                            Text(
-                                                if (castState.isPlaying) "Duraklat" else "Oynat",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = Color(0xFFCCCCCC)
-                                            )
-                                        }
-
-                                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                            FilledTonalIconButton(
-                                                onClick = {
-                                                    when (castState.targetType) {
-                                                        CastTargetType.CHROMECAST -> {
-                                                            val rmc =
-                                                                castContext?.sessionManager?.currentCastSession?.remoteMediaClient
-                                                            if (rmc != null) {
-                                                                val pos =
-                                                                    rmc.approximateStreamPosition + 15000L
-                                                                rmc.seek(
-                                                                    MediaSeekOptions.Builder()
-                                                                        .setPosition(pos).build()
-                                                                )
-                                                            }
-                                                        }
-
-                                                        CastTargetType.DLNA -> {
-                                                            castState.dlnaDevice?.let { dev ->
-                                                                coroutineScope.launch {
-                                                                    dlnaManager.seekDelta(dev, 15)
-                                                                }
-                                                            }
-                                                        }
-
-                                                        CastTargetType.WEB_RECEIVER -> {
-                                                            proxyServer.sendWebReceiverCommand(
-                                                                "seek_delta",
-                                                                15.0
-                                                            )
-                                                        }
-                                                    }
+                                                } catch (_: Exception) {
                                                 }
-                                            ) {
-                                                Icon(Icons.Default.FastForward, "15 sn İleri")
+                                            } else {
+                                                proxyServer.sendWatchCommand("volume_delta", -0.1)
                                             }
-                                            Text(
-                                                "+15 sn",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = Color(0xFFCCCCCC)
-                                            )
                                         }
+                                    ) {
+                                        Icon(Icons.AutoMirrored.Filled.VolumeDown, "Ses Kıs")
+                                    }
 
-                                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                            FilledTonalIconButton(
-                                                onClick = {
-                                                    when (castState.targetType) {
-                                                        CastTargetType.CHROMECAST -> {
-                                                            val session =
-                                                                castContext?.sessionManager?.currentCastSession
-                                                            try {
-                                                                if (session != null) {
-                                                                    session.volume =
-                                                                        (session.volume - 0.1).coerceIn(
-                                                                            0.0,
-                                                                            1.0
-                                                                        )
-                                                                }
-                                                            } catch (_: Exception) {
-                                                            }
-                                                        }
-
-                                                        CastTargetType.DLNA -> {
-                                                            castState.dlnaDevice?.let { dev ->
-                                                                coroutineScope.launch {
-                                                                    dlnaManager.adjustVolume(
-                                                                        dev,
-                                                                        -5
-                                                                    )
-                                                                }
-                                                            }
-                                                        }
-
-                                                        CastTargetType.WEB_RECEIVER -> {
-                                                            proxyServer.sendWebReceiverCommand(
-                                                                "volume_delta",
-                                                                -0.1
-                                                            )
-                                                        }
+                                    FilledTonalIconButton(
+                                        onClick = {
+                                            if (castState.targetType == CastTargetType.CHROMECAST) {
+                                                val session = castContext?.sessionManager?.currentCastSession
+                                                try {
+                                                    if (session != null) {
+                                                        session.volume = (session.volume + 0.1).coerceIn(0.0, 1.0)
                                                     }
+                                                } catch (_: Exception) {
                                                 }
-                                            ) {
-                                                Icon(
-                                                    Icons.AutoMirrored.Filled.VolumeDown,
-                                                    "Ses Kıs"
-                                                )
+                                            } else {
+                                                proxyServer.sendWatchCommand("volume_delta", 0.1)
                                             }
-                                            Text(
-                                                "Ses -",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = Color(0xFFCCCCCC)
-                                            )
                                         }
+                                    ) {
+                                        Icon(Icons.AutoMirrored.Filled.VolumeUp, "Ses Aç")
+                                    }
 
-                                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                            FilledTonalIconButton(
-                                                onClick = {
-                                                    when (castState.targetType) {
-                                                        CastTargetType.CHROMECAST -> {
-                                                            val session =
-                                                                castContext?.sessionManager?.currentCastSession
-                                                            try {
-                                                                if (session != null) {
-                                                                    session.volume =
-                                                                        (session.volume + 0.1).coerceIn(
-                                                                            0.0,
-                                                                            1.0
-                                                                        )
-                                                                }
-                                                            } catch (_: Exception) {
-                                                            }
-                                                        }
-
-                                                        CastTargetType.DLNA -> {
-                                                            castState.dlnaDevice?.let { dev ->
-                                                                coroutineScope.launch {
-                                                                    dlnaManager.adjustVolume(
-                                                                        dev,
-                                                                        5
-                                                                    )
-                                                                }
-                                                            }
-                                                        }
-
-                                                        CastTargetType.WEB_RECEIVER -> {
-                                                            proxyServer.sendWebReceiverCommand(
-                                                                "volume_delta",
-                                                                0.1
-                                                            )
-                                                        }
-                                                    }
-                                                }
-                                            ) {
-                                                Icon(
-                                                    Icons.AutoMirrored.Filled.VolumeUp,
-                                                    "Ses Aç"
-                                                )
+                                    FilledTonalIconButton(
+                                        onClick = {
+                                            if (castState.targetType == CastTargetType.CHROMECAST) {
+                                                castContext?.sessionManager?.currentCastSession
+                                                    ?.remoteMediaClient?.stop()
+                                            } else {
+                                                proxyServer.sendWatchCommand("stop")
                                             }
-                                            Text(
-                                                "Ses +",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = Color(0xFFCCCCCC)
-                                            )
-                                        }
-
-                                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                            FilledTonalIconButton(
-                                                onClick = {
-                                                    when (castState.targetType) {
-                                                        CastTargetType.CHROMECAST -> {
-                                                            castContext?.sessionManager?.currentCastSession
-                                                                ?.remoteMediaClient?.stop()
-                                                        }
-
-                                                        CastTargetType.DLNA -> {
-                                                            castState.dlnaDevice?.let { dev ->
-                                                                coroutineScope.launch {
-                                                                    dlnaManager.stop(dev)
-                                                                }
-                                                            }
-                                                        }
-
-                                                        CastTargetType.WEB_RECEIVER -> {
-                                                            proxyServer.sendWebReceiverCommand("stop")
-                                                        }
-                                                    }
-                                                    activeCastState = null
-                                                },
-                                                colors = IconButtonDefaults.filledTonalIconButtonColors(
-                                                    containerColor = Color(0xFFB00020),
-                                                    contentColor = Color.White
-                                                )
-                                            ) {
-                                                Icon(Icons.Default.Stop, "Durdur")
-                                            }
-                                            Text(
-                                                "Durdur",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = Color(0xFFFF8A80)
-                                            )
-                                        }
+                                            activeCastState = null
+                                        },
+                                        colors = IconButtonDefaults.filledTonalIconButtonColors(
+                                            containerColor = Color(0xFFB00020),
+                                            contentColor = Color.White
+                                        )
+                                    ) {
+                                        Icon(Icons.Default.Stop, "Durdur")
                                     }
                                 }
                             }
@@ -869,10 +754,6 @@ fun WebVideoCasterApp() {
                 Surface(
                     shadowElevation = 10.dp,
                     tonalElevation = 4.dp,
-                    shape = if (activeCastState == null)
-                        RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp)
-                    else
-                        RoundedCornerShape(0.dp),
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Column(modifier = Modifier.fillMaxWidth()) {
@@ -928,15 +809,17 @@ fun WebVideoCasterApp() {
                         }
 
                         AnimatedVisibility(visible = isVideoPanelExpanded) {
-                            if (capturedVideos.isEmpty()) {
+                            val visibleVideos = capturedVideos.filter { !it.isShortAd }
+                                .ifEmpty { capturedVideos.toList() }
+                            if (visibleVideos.isEmpty()) {
                                 Box(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .padding(20.dp),
+                                        .padding(18.dp),
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Text(
-                                        text = "Henüz .mp4 veya .m3u8 yakalanmadı.\nWeb sayfasında videoyu oynatmayı başlatın.",
+                                        text = "Henüz video yakalanmadı. Sayfada videoyu oynatın.",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
@@ -945,17 +828,21 @@ fun WebVideoCasterApp() {
                                 LazyColumn(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .heightIn(max = 220.dp),
-                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                                        .heightIn(max = 200.dp),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                                     verticalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
-                                    items(capturedVideos, key = { it.url }) { video ->
+                                    items(visibleVideos, key = { it.url }) { video ->
+                                        val isMain = mainVideo?.url == video.url
                                         Card(
                                             modifier = Modifier
                                                 .fillMaxWidth()
-                                                .clickable { selectedVideoForAction = video },
+                                                .clickable { castMainVideoDirectly(video) },
                                             colors = CardDefaults.cardColors(
-                                                containerColor = MaterialTheme.colorScheme.surfaceVariant
+                                                containerColor = if (isMain)
+                                                    MaterialTheme.colorScheme.primaryContainer
+                                                else
+                                                    MaterialTheme.colorScheme.surfaceVariant
                                             )
                                         ) {
                                             Row(
@@ -965,44 +852,29 @@ fun WebVideoCasterApp() {
                                                 verticalAlignment = Alignment.CenterVertically
                                             ) {
                                                 Icon(
-                                                    imageVector = Icons.Default.PlayCircleOutline,
-                                                    contentDescription = null,
+                                                    imageVector = Icons.Default.Tv,
+                                                    contentDescription = "TV'ye Yayınla",
                                                     tint = MaterialTheme.colorScheme.primary,
-                                                    modifier = Modifier.size(30.dp)
+                                                    modifier = Modifier.size(26.dp)
                                                 )
                                                 Spacer(modifier = Modifier.width(10.dp))
                                                 Column(modifier = Modifier.weight(1f)) {
                                                     Row(verticalAlignment = Alignment.CenterVertically) {
-                                                        Surface(
-                                                            color = MaterialTheme.colorScheme.primaryContainer,
-                                                            shape = RoundedCornerShape(4.dp)
-                                                        ) {
+                                                        Text(
+                                                            text = "${video.type} • ${video.sizeOrQuality}",
+                                                            style = MaterialTheme.typography.labelSmall,
+                                                            fontWeight = FontWeight.Bold,
+                                                            color = MaterialTheme.colorScheme.primary
+                                                        )
+                                                        if (isMain) {
+                                                            Spacer(modifier = Modifier.width(6.dp))
                                                             Text(
-                                                                text = video.type,
+                                                                text = "• ANA VİDEO",
                                                                 style = MaterialTheme.typography.labelSmall,
-                                                                fontWeight = FontWeight.Bold,
-                                                                modifier = Modifier.padding(
-                                                                    horizontal = 6.dp,
-                                                                    vertical = 2.dp
-                                                                )
-                                                            )
-                                                        }
-                                                        Spacer(modifier = Modifier.width(6.dp))
-                                                        Surface(
-                                                            color = MaterialTheme.colorScheme.secondaryContainer,
-                                                            shape = RoundedCornerShape(4.dp)
-                                                        ) {
-                                                            Text(
-                                                                text = video.sizeOrQuality,
-                                                                style = MaterialTheme.typography.labelSmall,
-                                                                modifier = Modifier.padding(
-                                                                    horizontal = 6.dp,
-                                                                    vertical = 2.dp
-                                                                )
+                                                                fontWeight = FontWeight.Bold
                                                             )
                                                         }
                                                     }
-                                                    Spacer(modifier = Modifier.height(3.dp))
                                                     Text(
                                                         text = video.title,
                                                         style = MaterialTheme.typography.bodyMedium,
@@ -1010,12 +882,25 @@ fun WebVideoCasterApp() {
                                                         maxLines = 1,
                                                         overflow = TextOverflow.Ellipsis
                                                     )
-                                                    Text(
-                                                        text = video.url,
-                                                        style = MaterialTheme.typography.bodySmall,
-                                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                        maxLines = 1,
-                                                        overflow = TextOverflow.Ellipsis
+                                                }
+                                                IconButton(
+                                                    onClick = {
+                                                        proxyServer.registerVideoContext(
+                                                            video.url,
+                                                            video.referer,
+                                                            currentUserAgent
+                                                        )
+                                                        playingOnPhoneVideo = video.copy(
+                                                            url = proxyServer.buildProxyUrl(
+                                                                video.url,
+                                                                video.referer
+                                                            )
+                                                        )
+                                                    }
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Default.PlayCircleOutline,
+                                                        contentDescription = "Telefonda Aç"
                                                     )
                                                 }
                                             }
@@ -1137,7 +1022,7 @@ fun WebVideoCasterApp() {
                                     )
                                 }
 
-                                if (isVideoUrl(reqUrl)) {
+                                if (isVideoUrl(reqUrl) && !isLikelyAdVideoUrl(reqUrl)) {
                                     val capturedReferer =
                                         request.requestHeaders?.get("Referer")
                                             ?: request.requestHeaders?.get("referer")
@@ -1162,15 +1047,13 @@ fun WebVideoCasterApp() {
                                                     type = typeLabel,
                                                     title = pageTitle,
                                                     referer = capturedReferer,
-                                                    sizeOrQuality = if (isHls) "HLS Akışı..." else "Boyut ölçülüyor..."
+                                                    isHls = isHls,
+                                                    sizeOrQuality = if (isHls) "HLS Akışı" else "Ölçülüyor..."
                                                 )
                                             )
-                                            if (capturedVideos.size == 1) {
-                                                isVideoPanelExpanded = true
-                                            }
 
                                             coroutineScope.launch {
-                                                val info = probeVideoMetadata(
+                                                val (info, bytes) = probeVideoMetadata(
                                                     videoUrl = reqUrl,
                                                     referer = capturedReferer,
                                                     userAgent = currentUserAgent,
@@ -1178,8 +1061,12 @@ fun WebVideoCasterApp() {
                                                 )
                                                 val idx = capturedVideos.indexOfFirst { it.url == reqUrl }
                                                 if (idx != -1) {
-                                                    capturedVideos[idx] =
-                                                        capturedVideos[idx].copy(sizeOrQuality = info)
+                                                    val shortAd = !isHls && bytes in 1L until 1_000_000L
+                                                    capturedVideos[idx] = capturedVideos[idx].copy(
+                                                        sizeBytes = bytes,
+                                                        sizeOrQuality = info,
+                                                        isShortAd = shortAd
+                                                    )
                                                 }
                                             }
                                         }
@@ -1198,173 +1085,30 @@ fun WebVideoCasterApp() {
         }
     }
 
-    selectedVideoForAction?.let { video ->
-        AlertDialog(
-            onDismissRequest = { selectedVideoForAction = null },
-            title = { Text("Yayın Yöntemi Seçin") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text(
-                        text = video.title,
-                        fontWeight = FontWeight.Bold,
-                        style = MaterialTheme.typography.bodyLarge
-                    )
-                    Text(
-                        text = "${video.type} • ${video.sizeOrQuality}",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.primary
-                    )
-
-                    Card(
-                        colors = CardDefaults.cardColors(
-                            containerColor = MaterialTheme.colorScheme.surfaceVariant
-                        )
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { useProxyRouting = !useProxyRouting }
-                                .padding(horizontal = 12.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = "Telefon Üzerinden Yönlendir (Proxy)",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                                Text(
-                                    text = "Cookie ve Referer aktararak siyah ekran / 403 engellerini çözer.",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                            Switch(
-                                checked = useProxyRouting,
-                                onCheckedChange = { useProxyRouting = it }
-                            )
-                        }
-                    }
-
-                    Button(
-                        onClick = {
-                            val streamUrl = resolvePlayableUrl(video)
-                            selectedVideoForAction = null
-                            val session = castContext?.sessionManager?.currentCastSession
-                            if (session != null && session.isConnected) {
-                                val ok = castVideoToChromecast(context, session, streamUrl, video.title)
-                                if (ok) {
-                                    activeCastState = ActiveCastState(
-                                        targetType = CastTargetType.CHROMECAST,
-                                        deviceName = session.castDevice?.friendlyName ?: "Chromecast",
-                                        videoTitle = video.title,
-                                        videoUrl = streamUrl,
-                                        isPlaying = true
-                                    )
-                                    isRemoteExpanded = true
-                                }
-                            } else {
-                                pendingChromecastVideo = streamUrl to video.title
-                                val opened = mediaRouteButtonRef?.showDialog() == true
-                                if (!opened) {
-                                    Toast.makeText(
-                                        context,
-                                        "Chromecast penceresi açılamadı. Wi-Fi bağlantınızı kontrol edin.",
-                                        Toast.LENGTH_LONG
-                                    ).show()
-                                }
-                            }
-                        },
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Icon(Icons.Default.Cast, null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            if (isChromecastConnected) "Chromecast'e Yayınla"
-                            else "Chromecast Seç ve Yayınla"
-                        )
-                    }
-
-                    Button(
-                        onClick = {
-                            val streamUrl = resolvePlayableUrl(video)
-                            selectedVideoForAction = null
-                            pendingDlnaCastRequest = video to streamUrl
-                            showTvDiscoveryDialog = true
-                            scanDlnaTvs()
-                        },
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = MaterialTheme.colorScheme.secondary
-                        ),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Icon(Icons.Default.Tv, null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text("DLNA / Smart TV'ye Yayınla")
-                    }
-
-                    OutlinedButton(
-                        onClick = {
-                            val streamUrl = resolvePlayableUrl(video)
-                            selectedVideoForAction = null
-                            proxyServer.setWebReceiverMedia(streamUrl, video.title)
-                            activeCastState = ActiveCastState(
-                                targetType = CastTargetType.WEB_RECEIVER,
-                                deviceName = "Web Receiver (${proxyServer.getReceiverUrl()})",
-                                videoTitle = video.title,
-                                videoUrl = streamUrl,
-                                isPlaying = true
-                            )
-                            isRemoteExpanded = true
-                            Toast.makeText(
-                                context,
-                                "TV tarayıcısından ${proxyServer.getReceiverUrl()} adresini açın.",
-                                Toast.LENGTH_LONG
-                            ).show()
-                        },
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Icon(Icons.Default.Language, null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text("Web TV Receiver'a Gönder (:8080)")
-                    }
-
-                    OutlinedButton(
-                        onClick = {
-                            val streamUrl = resolvePlayableUrl(video)
-                            selectedVideoForAction = null
-                            playingOnPhoneVideo = video.copy(url = streamUrl)
-                        },
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Icon(Icons.Default.PlayArrow, null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text("Telefonda Aç")
-                    }
-                }
-            },
-            confirmButton = {},
-            dismissButton = {
-                TextButton(onClick = { selectedVideoForAction = null }) {
-                    Text("Kapat")
-                }
-            }
-        )
-    }
-
-    if (showTvDiscoveryDialog) {
+    if (showTvPickerDialog) {
         AlertDialog(
             onDismissRequest = {
-                showTvDiscoveryDialog = false
-                pendingDlnaCastRequest = null
+                showTvPickerDialog = false
+                pendingVideoForTv = null
             },
             title = {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("Ağdaki TV'ler (DLNA)", modifier = Modifier.weight(1f))
-                    IconButton(onClick = { scanDlnaTvs() }, enabled = !isScanningDlna) {
+                    Text("TV Seç", modifier = Modifier.weight(1f))
+                    IconButton(
+                        onClick = {
+                            isScanningTvs = true
+                            coroutineScope.launch {
+                                val found = dlnaManager.discoverDevices(3500L)
+                                discoveredTvs.clear()
+                                discoveredTvs.addAll(found)
+                                isScanningTvs = false
+                            }
+                        },
+                        enabled = !isScanningTvs
+                    ) {
                         Icon(Icons.Default.Refresh, "Yeniden Tara")
                     }
                 }
@@ -1378,59 +1122,55 @@ fun WebVideoCasterApp() {
                     ) {
                         Column(modifier = Modifier.padding(10.dp)) {
                             Text(
-                                text = "Web TV Tarayıcı Adresi (Port 8080)",
+                                text = "TV Tarayıcı Adresi (/watch)",
                                 style = MaterialTheme.typography.labelMedium,
                                 fontWeight = FontWeight.Bold
                             )
                             Text(
-                                text = proxyServer.getReceiverUrl(),
+                                text = proxyServer.getWatchUrl(),
                                 style = MaterialTheme.typography.bodyMedium,
                                 fontWeight = FontWeight.SemiBold
                             )
                         }
                     }
 
-                    if (isScanningDlna) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.padding(vertical = 8.dp)
-                        ) {
-                            CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.dp)
+                    if (isScanningTvs) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
                             Spacer(modifier = Modifier.width(10.dp))
-                            Text("SSDP ile ağdaki DLNA TV'ler taranıyor...")
+                            Text("Ağdaki LG TV ve cihazlar taranıyor...")
                         }
                     }
 
-                    if (!isScanningDlna && dlnaDevices.isEmpty()) {
+                    if (!isScanningTvs && discoveredTvs.isEmpty()) {
                         Text(
-                            text = "Ağda DLNA (MediaRenderer) TV bulunamadı. Telefon ve TV'nin aynı Wi-Fi ağında olduğundan emin olun veya Web TV Receiver adresini kullanın.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            text = "TV bulunamadı. TV tarayıcısından yukarıdaki /watch adresini doğrudan açabilirsiniz.",
+                            style = MaterialTheme.typography.bodySmall
                         )
                     } else {
                         LazyColumn(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .heightIn(max = 240.dp),
+                                .heightIn(max = 220.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            items(dlnaDevices, key = { it.locationUrl }) { device ->
+                            items(discoveredTvs, key = { it.locationUrl }) { device ->
                                 Card(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .clickable {
-                                            val req = pendingDlnaCastRequest
-                                            if (req != null) {
-                                                showTvDiscoveryDialog = false
-                                                pendingDlnaCastRequest = null
-                                                startDlnaPlayback(device, req.first, req.second)
+                                            preferredTv = device
+                                            showTvPickerDialog = false
+                                            val videoToPlay = pendingVideoForTv ?: mainVideo
+                                            pendingVideoForTv = null
+                                            if (videoToPlay != null) {
+                                                launchWatchOnTv(device, videoToPlay)
                                             } else {
                                                 Toast.makeText(
                                                     context,
-                                                    "${device.friendlyName} hazır. Bir video yakalayıp seçin.",
+                                                    "${device.friendlyName} seçildi.",
                                                     Toast.LENGTH_SHORT
                                                 ).show()
-                                                showTvDiscoveryDialog = false
                                             }
                                         },
                                     colors = CardDefaults.cardColors(
@@ -1454,7 +1194,8 @@ fun WebVideoCasterApp() {
                                                 style = MaterialTheme.typography.bodyMedium
                                             )
                                             Text(
-                                                text = device.avTransportControlUrl,
+                                                text = if (device.isLgWebOs) "LG webOS (/watch açılır)"
+                                                else device.locationUrl,
                                                 style = MaterialTheme.typography.bodySmall,
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                                 maxLines = 1,
@@ -1471,8 +1212,8 @@ fun WebVideoCasterApp() {
             confirmButton = {
                 TextButton(
                     onClick = {
-                        showTvDiscoveryDialog = false
-                        pendingDlnaCastRequest = null
+                        showTvPickerDialog = false
+                        pendingVideoForTv = null
                     }
                 ) {
                     Text("Kapat")
@@ -1490,6 +1231,22 @@ fun WebVideoCasterApp() {
     }
 }
 
+private fun selectMainVideo(videos: List<CapturedVideo>): CapturedVideo? {
+    val valid = videos.filter { !it.isShortAd }
+    val pool = valid.ifEmpty { videos }
+    if (pool.isEmpty()) return null
+
+    val hlsVideos = pool.filter { it.isHls }
+    if (hlsVideos.isNotEmpty()) {
+        return hlsVideos.firstOrNull {
+            val lower = it.url.lowercase()
+            lower.contains("master") || lower.contains("index") || lower.contains("playlist")
+        } ?: hlsVideos.first()
+    }
+
+    return pool.maxByOrNull { it.sizeBytes } ?: pool.first()
+}
+
 private fun isVideoUrl(url: String): Boolean {
     val lower = url.lowercase()
     if (lower.startsWith("blob:") || lower.startsWith("data:")) return false
@@ -1500,28 +1257,23 @@ private fun isVideoUrl(url: String): Boolean {
         lower.contains(".m3u8?")
 }
 
+private fun isLikelyAdVideoUrl(url: String): Boolean {
+    val lower = url.lowercase()
+    val adSegments = listOf(
+        "/ads/", "/ad/", "preroll", "midroll", "postroll", "bumper",
+        "doubleclick", "googlesyndication", "vast", "vmap", "popads", "adsterra"
+    )
+    return adSegments.any { lower.contains(it) }
+}
+
 private fun isAdOrPopupDomain(host: String): Boolean {
     if (host.isBlank()) return false
     val adKeywords = listOf(
-        "doubleclick.net",
-        "googlesyndication.com",
-        "googleadservices.com",
-        "adservice.google.",
-        "popads.net",
-        "popcash.net",
-        "propellerads.com",
-        "exoclick.com",
-        "juicyads.com",
-        "adsterra.com",
-        "adnxs.com",
-        "taboola.com",
-        "outbrain.com",
-        "mgid.com",
-        "onclickalgo.com",
-        "trafficjunky.net",
-        "hilltopads.net",
-        "bet365",
-        "1xbet"
+        "doubleclick.net", "googlesyndication.com", "googleadservices.com",
+        "adservice.google.", "popads.net", "popcash.net", "propellerads.com",
+        "exoclick.com", "juicyads.com", "adsterra.com", "adnxs.com",
+        "taboola.com", "outbrain.com", "mgid.com", "onclickalgo.com",
+        "trafficjunky.net", "hilltopads.net", "bet365", "1xbet"
     )
     return adKeywords.any { host.contains(it) }
 }
@@ -1536,7 +1288,7 @@ private suspend fun probeVideoMetadata(
     referer: String,
     userAgent: String,
     isHls: Boolean
-): String = withContext(Dispatchers.IO) {
+): Pair<String, Long> = withContext(Dispatchers.IO) {
     var conn: HttpURLConnection? = null
     try {
         if (isHls) {
@@ -1557,16 +1309,16 @@ private suspend fun probeVideoMetadata(
                 val manifest = conn.inputStream.bufferedReader(StandardCharsets.UTF_8).use {
                     it.readText()
                 }
-                val resMatches = Regex("""RESOLUTION=\d+x(\d+)""").findAll(manifest)
+                val maxRes = Regex("RESOLUTION=\\d+x(\\d+)").findAll(manifest)
                     .mapNotNull { it.groupValues[1].toIntOrNull() }
                     .maxOrNull()
-                return@withContext if (resMatches != null) {
-                    "HLS Akış • ${resMatches}p"
+                return@withContext if (maxRes != null) {
+                    "HLS • ${maxRes}p" to -1L
                 } else {
-                    "HLS Akış (.m3u8)"
+                    "HLS Akışı" to -1L
                 }
             }
-            "HLS Akış"
+            "HLS Akışı" to -1L
         } else {
             conn = (URL(videoUrl).openConnection() as HttpURLConnection).apply {
                 requestMethod = "HEAD"
@@ -1583,13 +1335,13 @@ private suspend fun probeVideoMetadata(
             }
             val length = conn.getHeaderField("Content-Length")?.toLongOrNull() ?: -1L
             if (length > 0L) {
-                formatFileSize(length)
+                formatFileSize(length) to length
             } else {
-                "MP4 Video"
+                "MP4 Video" to -1L
             }
         }
     } catch (_: Exception) {
-        if (isHls) "HLS Akış" else "MP4 Video"
+        (if (isHls) "HLS Akışı" else "MP4 Video") to -1L
     } finally {
         conn?.disconnect()
     }
