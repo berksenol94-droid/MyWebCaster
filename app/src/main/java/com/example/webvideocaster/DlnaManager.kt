@@ -2,21 +2,16 @@ package com.example.webvideocaster
 
 import android.content.Context
 import android.net.wifi.WifiManager
-import android.util.Base64
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
-import org.json.JSONArray
-import org.json.JSONObject
 import org.w3c.dom.Element
 import org.xml.sax.InputSource
-import java.io.ByteArrayOutputStream
-import java.io.InputStream
-import java.io.OutputStream
 import java.io.StringReader
 import java.net.DatagramPacket
 import java.net.HttpURLConnection
@@ -29,13 +24,8 @@ import java.net.Socket
 import java.net.SocketTimeoutException
 import java.net.URL
 import java.nio.charset.StandardCharsets
-import java.security.SecureRandom
-import java.security.cert.X509Certificate
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
-import javax.net.ssl.SSLContext
-import javax.net.ssl.TrustManager
-import javax.net.ssl.X509TrustManager
 import javax.xml.parsers.DocumentBuilderFactory
 
 data class DlnaDevice(
@@ -88,7 +78,7 @@ class DlnaManager(private val context: Context) {
                         .distinct()
 
                     val tcpJob = async {
-                        scanSubnetsTcp(subnetPrefixes, localIpStrings, openPortsByIp)
+                        scanUpnpSubnetsTcp(subnetPrefixes, localIpStrings, openPortsByIp)
                     }
 
                     ssdpJobs.awaitAll()
@@ -104,66 +94,49 @@ class DlnaManager(private val context: Context) {
             }
 
             val devicesByKey = linkedMapOf<String, DlnaDevice>()
-            val discoveredNamesByIp = mutableMapOf<String, String>()
             val coveredIps = mutableSetOf<String>()
 
             for (loc in locationUrls) {
-                val parsed = fetchAndParseLocation(loc)
-                if (parsed != null) {
-                    val hostIp = extractHost(loc)
-                    if (!hostIp.isNullOrBlank() && parsed.friendlyName.isNotBlank()) {
-                        discoveredNamesByIp.putIfAbsent(hostIp, parsed.friendlyName)
-                    }
-                    val hasLgPorts = hostIp != null && (
-                        openPortsByIp[hostIp]?.contains(3000) == true ||
-                            openPortsByIp[hostIp]?.contains(3001) == true
-                        )
-                    if (parsed.device != null && !hasLgPorts) {
-                        val key = parsed.device.udn.ifBlank { parsed.device.avTransportControlUrl }
-                        if (!devicesByKey.containsKey(key)) {
-                            devicesByKey[key] = parsed.device
-                            if (!hostIp.isNullOrBlank()) coveredIps.add(hostIp)
-                        }
+                val device = fetchAndParseDeviceDescription(loc)
+                if (device != null) {
+                    val key = device.udn.ifBlank { device.avTransportControlUrl }
+                    if (!devicesByKey.containsKey(key)) {
+                        devicesByKey[key] = device
+                        extractHost(loc)?.let { coveredIps.add(it) }
                     }
                 }
             }
 
+            // SSDP yanıtı kaçan cihazlar için açık UPnP portlarından XML açıklamalarını çek
             for ((ip, ports) in openPortsByIp) {
-                if (ports.contains(3000) || ports.contains(3001)) {
-                    val port = if (ports.contains(3000)) 3000 else 3001
-                    val tvName = discoveredNamesByIp[ip] ?: "LG webOS TV ($ip)"
-                    val lgDevice = DlnaDevice(
-                        udn = "lg-webos-$ip",
-                        friendlyName = tvName,
-                        locationUrl = "http://$ip:$port",
-                        avTransportControlUrl = "lg-webos://$ip:$port",
-                        avTransportServiceType = "urn:lge-com:service:webos-ssap:1",
-                        renderingControlUrl = null,
-                        renderingServiceType = null,
-                        isLgWebOs = true
-                    )
-                    devicesByKey[lgDevice.udn] = lgDevice
-                    coveredIps.add(ip)
-                    continue
-                }
-
                 if (coveredIps.contains(ip)) continue
 
-                val upnpCandidateUrls = buildList {
+                val candidateUrls = buildList {
+                    if (ports.contains(1995)) {
+                        add("http://$ip:1995/dmr")
+                        add("http://$ip:1995/")
+                    }
+                    if (ports.contains(1567)) {
+                        add("http://$ip:1567/dmr")
+                        add("http://$ip:1567/")
+                    }
                     if (ports.contains(1400)) add("http://$ip:1400/xml/device_description.xml")
-                    if (ports.contains(9197)) add("http://$ip:9197/dmr")
+                    if (ports.contains(9197)) {
+                        add("http://$ip:9197/dmr")
+                        add("http://$ip:9197/MediaRenderer/desc.xml")
+                    }
                     if (ports.contains(8080)) {
                         add("http://$ip:8080/description.xml")
                         add("http://$ip:8080/dmr.xml")
                     }
                 }
 
-                for (candidateUrl in upnpCandidateUrls) {
-                    val parsed = fetchAndParseLocation(candidateUrl)
-                    if (parsed?.device != null) {
-                        val key = parsed.device.udn.ifBlank { parsed.device.avTransportControlUrl }
+                for (candidateUrl in candidateUrls) {
+                    val device = fetchAndParseDeviceDescription(candidateUrl)
+                    if (device != null) {
+                        val key = device.udn.ifBlank { device.avTransportControlUrl }
                         if (!devicesByKey.containsKey(key)) {
-                            devicesByKey[key] = parsed.device
+                            devicesByKey[key] = device
                             coveredIps.add(ip)
                         }
                         break
@@ -171,7 +144,7 @@ class DlnaManager(private val context: Context) {
                 }
             }
 
-            devicesByKey.values.sortedByDescending { it.isLgWebOs }
+            devicesByKey.values.toList()
         }
 
     private fun findActiveWifiInterfaces(): List<ActiveWifiInterface> {
@@ -226,9 +199,9 @@ class DlnaManager(private val context: Context) {
 
             val multicastAddr = InetAddress.getByName("239.255.255.250")
             val searchTargets = listOf(
-                "ssdp:all",
                 "urn:schemas-upnp-org:device:MediaRenderer:1",
-                "urn:dial-multiscreen-org:service:dial:1"
+                "urn:schemas-upnp-org:service:AVTransport:1",
+                "ssdp:all"
             )
 
             repeat(3) { round ->
@@ -286,12 +259,12 @@ class DlnaManager(private val context: Context) {
         }
     }
 
-    private suspend fun scanSubnetsTcp(
+    private suspend fun scanUpnpSubnetsTcp(
         subnetPrefixes: List<String>,
         localIpStrings: Set<String>,
         openPortsByIp: ConcurrentHashMap<String, MutableSet<Int>>
     ) = coroutineScope {
-        val targetPorts = listOf(3000, 3001, 8008, 1400, 8080, 9197)
+        val targetPorts = listOf(1400, 1567, 1995, 8080, 9197)
         val semaphore = Semaphore(64)
         val jobs = mutableListOf<kotlinx.coroutines.Deferred<Unit>>()
 
@@ -359,12 +332,7 @@ class DlnaManager(private val context: Context) {
         return null
     }
 
-    private data class ParsedXmlLocation(
-        val friendlyName: String,
-        val device: DlnaDevice?
-    )
-
-    private fun fetchAndParseLocation(locationUrl: String): ParsedXmlLocation? {
+    private fun fetchAndParseDeviceDescription(locationUrl: String): DlnaDevice? {
         var conn: HttpURLConnection? = null
         return try {
             conn = (URL(locationUrl).openConnection() as HttpURLConnection).apply {
@@ -410,22 +378,18 @@ class DlnaManager(private val context: Context) {
                 }
             }
 
-            val dlnaDevice = if (avControlUrl != null) {
-                DlnaDevice(
-                    udn = udn,
-                    friendlyName = friendlyName,
-                    locationUrl = locationUrl,
-                    avTransportControlUrl = avControlUrl,
-                    avTransportServiceType = avServiceType,
-                    renderingControlUrl = rcControlUrl,
-                    renderingServiceType = if (rcControlUrl != null) rcServiceType else null,
-                    isLgWebOs = false
-                )
-            } else {
-                null
-            }
+            if (avControlUrl == null) return null
 
-            ParsedXmlLocation(friendlyName = friendlyName, device = dlnaDevice)
+            DlnaDevice(
+                udn = udn,
+                friendlyName = friendlyName,
+                locationUrl = locationUrl,
+                avTransportControlUrl = avControlUrl,
+                avTransportServiceType = avServiceType,
+                renderingControlUrl = rcControlUrl,
+                renderingServiceType = if (rcControlUrl != null) rcServiceType else null,
+                isLgWebOs = false
+            )
         } catch (_: Exception) {
             null
         } finally {
@@ -446,54 +410,60 @@ class DlnaManager(private val context: Context) {
         return null
     }
 
-    suspend fun castWatchPageToLgTv(device: DlnaDevice, watchUrl: String): Result<Unit> =
-        withContext(Dispatchers.IO) {
-            if (!device.avTransportControlUrl.startsWith("lg-webos://")) {
-                return@withContext Result.failure(IllegalStateException("Cihaz LG webOS değil"))
-            }
-            val hostPort = device.avTransportControlUrl.removePrefix("lg-webos://")
-            val ip = hostPort.substringBefore(':')
-            val primaryPort = hostPort.substringAfter(':', "3000").toIntOrNull() ?: 3000
-
-            val firstTry = openUrlOnLgWebOs(ip, primaryPort, watchUrl)
-            if (firstTry.isSuccess) return@withContext firstTry
-
-            val fallbackPort = if (primaryPort == 3000) 3001 else 3000
-            openUrlOnLgWebOs(ip, fallbackPort, watchUrl)
-        }
+    // MainActivity.kt uyumluluğu için korunur; web tarayıcısı açmaz, doğrudan DLNA donanım oynatıcısına yönlendirir
+    suspend fun castWatchPageToLgTv(device: DlnaDevice, watchUrl: String): Result<Unit> {
+        val streamUrl = convertWatchUrlToStreamUrl(watchUrl)
+        return castVideo(device, streamUrl, "Web Video")
+    }
 
     suspend fun castVideo(device: DlnaDevice, videoUrl: String, title: String): Result<Unit> =
         withContext(Dispatchers.IO) {
-            if (device.avTransportControlUrl.startsWith("lg-webos://")) {
-                return@withContext castWatchPageToLgTv(device, videoUrl)
-            }
-
-            val isHls = videoUrl.lowercase().contains(".m3u8")
-            val protocolInfo = if (isHls) {
-                "http-get:*:application/x-mpegurl:*"
+            val streamUrl = convertWatchUrlToStreamUrl(videoUrl)
+            val lower = streamUrl.lowercase().substringBefore('?')
+            val protocolInfo = if (lower.endsWith(".m3u8") || lower.endsWith(".ts")) {
+                "http-get:*:video/MP2T:*"
             } else {
                 "http-get:*:video/mp4:*"
             }
-            val safeTitle = escapeXml(title)
-            val safeUrl = escapeXml(videoUrl)
-            val didl = """
-                <DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/">
-                <item id="0" parentID="-1" restricted="1">
-                <dc:title>$safeTitle</dc:title>
-                <upnp:class>object.item.videoItem</upnp:class>
-                <res protocolInfo="$protocolInfo">$safeUrl</res>
-                </item>
-                </DIDL-Lite>
-            """.trimIndent()
+
+            val safeTitle = escapeXml(title.ifBlank { "Web Video" })
+            val safeUrl = escapeXml(streamUrl)
+
+            // Kompakt ve standart DLNA DIDL-Lite XML meta verisi
+            val didl = "<DIDL-Lite xmlns=\"urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/\" " +
+                "xmlns:dc=\"http://purl.org/dc/elements/1.1/\" " +
+                "xmlns:upnp=\"urn:schemas-upnp-org:metadata-1-0/upnp/\" " +
+                "xmlns:dlna=\"urn:schemas-dlna-org:metadata-1-0/\">" +
+                "<item id=\"0\" parentID=\"-1\" restricted=\"1\">" +
+                "<dc:title>$safeTitle</dc:title>" +
+                "<upnp:class>object.item.videoItem</upnp:class>" +
+                "<res protocolInfo=\"$protocolInfo\">$safeUrl</res>" +
+                "</item>" +
+                "</DIDL-Lite>"
+
+            // Bazı LG TV'lerde önceki oynatma durumunu sıfırlamak için önce sessiz Stop gönder
+            try {
+                val stopBody = buildSoapEnvelope(
+                    device.avTransportServiceType,
+                    "Stop",
+                    "<InstanceID>0</InstanceID>"
+                )
+                sendSoapAction(
+                    device.avTransportControlUrl,
+                    device.avTransportServiceType,
+                    "Stop",
+                    stopBody
+                )
+                delay(150)
+            } catch (_: Exception) {
+            }
 
             val setUriBody = buildSoapEnvelope(
                 serviceType = device.avTransportServiceType,
                 action = "SetAVTransportURI",
-                innerXml = """
-                    <InstanceID>0</InstanceID>
-                    <CurrentURI>$safeUrl</CurrentURI>
-                    <CurrentURIMetaData>${escapeXml(didl)}</CurrentURIMetaData>
-                """.trimIndent()
+                innerXml = "<InstanceID>0</InstanceID>" +
+                    "<CurrentURI>$safeUrl</CurrentURI>" +
+                    "<CurrentURIMetaData>${escapeXml(didl)}</CurrentURIMetaData>"
             )
 
             val setResult = sendSoapAction(
@@ -504,13 +474,12 @@ class DlnaManager(private val context: Context) {
             )
             if (setResult.isFailure) return@withContext setResult.map { }
 
+            delay(150)
+
             val playBody = buildSoapEnvelope(
                 serviceType = device.avTransportServiceType,
                 action = "Play",
-                innerXml = """
-                    <InstanceID>0</InstanceID>
-                    <Speed>1</Speed>
-                """.trimIndent()
+                innerXml = "<InstanceID>0</InstanceID><Speed>1</Speed>"
             )
             sendSoapAction(
                 controlUrl = device.avTransportControlUrl,
@@ -520,235 +489,16 @@ class DlnaManager(private val context: Context) {
             ).map { }
         }
 
-    private fun createLgSocket(ip: String, port: Int): Socket {
-        if (port == 3001) {
-            val trustAll = arrayOf<TrustManager>(object : X509TrustManager {
-                override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
-                override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
-                override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
-            })
-            val sslContext = SSLContext.getInstance("TLS").apply {
-                init(null, trustAll, SecureRandom())
-            }
-            return sslContext.socketFactory.createSocket().apply {
-                connect(InetSocketAddress(ip, port), 2500)
-                soTimeout = 15000
-            }
-        }
-        return Socket().apply {
-            connect(InetSocketAddress(ip, port), 2500)
-            soTimeout = 15000
-        }
-    }
-
-    private fun openUrlOnLgWebOs(ip: String, port: Int, watchUrl: String): Result<Unit> {
-        var socket: Socket? = null
-        return try {
-            socket = createLgSocket(ip, port)
-            val output = socket.getOutputStream()
-            val input = socket.getInputStream()
-
-            val keyBytes = ByteArray(16)
-            SecureRandom().nextBytes(keyBytes)
-            val wsKey = Base64.encodeToString(keyBytes, Base64.NO_WRAP)
-
-            val handshake = buildString {
-                append("GET / HTTP/1.1\r\n")
-                append("Host: $ip:$port\r\n")
-                append("Upgrade: websocket\r\n")
-                append("Connection: Upgrade\r\n")
-                append("Sec-WebSocket-Key: $wsKey\r\n")
-                append("Sec-WebSocket-Version: 13\r\n\r\n")
-            }
-            output.write(handshake.toByteArray(StandardCharsets.UTF_8))
-            output.flush()
-
-            val headerText = readHttpHandshakeHeaders(input)
-            if (!headerText.contains("101")) {
-                return Result.failure(IllegalStateException("LG webOS WebSocket reddedildi"))
-            }
-
-            val prefs = context.getSharedPreferences("lg_webos_keys", Context.MODE_PRIVATE)
-            val savedClientKey = prefs.getString("key_$ip", null)
-
-            val payloadObj = JSONObject().apply {
-                put("forcePairing", false)
-                put("pairingType", "PROMPT")
-                if (!savedClientKey.isNullOrBlank()) {
-                    put("client-key", savedClientKey)
-                }
-                put("manifest", JSONObject().apply {
-                    put("manifestVersion", 1)
-                    put("appVersion", "1.1")
-                    put("signed", JSONObject().apply {
-                        put("created", "20140509")
-                        put("appId", "com.example.webvideocaster")
-                        put("vendorId", "com.lge")
-                    })
-                    put("permissions", JSONArray().apply {
-                        put("LAUNCH")
-                        put("LAUNCH_WEBAPP")
-                        put("CONTROL_AUDIO")
-                        put("CONTROL_PLAYBACK")
-                    })
-                })
-            }
-
-            val registerMsg = JSONObject().apply {
-                put("type", "register")
-                put("id", "reg_0")
-                put("payload", payloadObj)
-            }.toString()
-
-            sendWsTextFrame(output, registerMsg)
-
-            var registered = false
-            for (step in 0 until 8) {
-                val frame = readWsTextFrame(input) ?: break
-                val json = JSONObject(frame)
-                val type = json.optString("type")
-                if (type == "registered") {
-                    val newKey = json.optJSONObject("payload")?.optString("client-key")
-                    if (!newKey.isNullOrBlank()) {
-                        prefs.edit().putString("key_$ip", newKey).apply()
-                    }
-                    registered = true
-                    break
-                } else if (type == "error") {
-                    return Result.failure(
-                        IllegalStateException(json.optString("error", "TV eşleşmeyi reddetti"))
-                    )
-                }
-            }
-
-            if (!registered) {
-                return Result.failure(IllegalStateException("TV ekranındaki izin onayını kabul edin"))
-            }
-
-            val openMsg = JSONObject().apply {
-                put("type", "request")
-                put("id", "open_watch")
-                put("uri", "ssap://system.launcher/open")
-                put("payload", JSONObject().apply {
-                    put("target", watchUrl)
-                })
-            }.toString()
-
-            sendWsTextFrame(output, openMsg)
-            try {
-                readWsTextFrame(input)
-            } catch (_: Exception) {
-            }
-            Result.success(Unit)
-        } catch (e: Exception) {
-            Result.failure(IllegalStateException("LG TV ($ip:$port): ${e.message}"))
-        } finally {
-            try {
-                socket?.close()
-            } catch (_: Exception) {
-            }
-        }
-    }
-
-    private fun readHttpHandshakeHeaders(input: InputStream): String {
-        val baos = ByteArrayOutputStream()
-        var state = 0
-        while (true) {
-            val b = input.read()
-            if (b == -1) break
-            baos.write(b)
-            state = when {
-                state == 0 && b == '\r'.code -> 1
-                state == 1 && b == '\n'.code -> 2
-                state == 2 && b == '\r'.code -> 3
-                state == 3 && b == '\n'.code -> 4
-                b == '\r'.code -> 1
-                else -> 0
-            }
-            if (state == 4) break
-        }
-        return baos.toString("UTF-8")
-    }
-
-    private fun sendWsTextFrame(output: OutputStream, text: String) {
-        val payload = text.toByteArray(StandardCharsets.UTF_8)
-        val out = ByteArrayOutputStream()
-        out.write(0x81)
-        when {
-            payload.size <= 125 -> out.write(0x80 or payload.size)
-            payload.size <= 65535 -> {
-                out.write(0x80 or 126)
-                out.write((payload.size shr 8) and 0xFF)
-                out.write(payload.size and 0xFF)
-            }
-            else -> {
-                out.write(0x80 or 127)
-                for (shift in 56 downTo 0 step 8) {
-                    out.write(((payload.size.toLong() shr shift) and 0xFF).toInt())
-                }
-            }
-        }
-        val mask = ByteArray(4)
-        SecureRandom().nextBytes(mask)
-        out.write(mask)
-        for (i in payload.indices) {
-            out.write(payload[i].toInt() xor mask[i % 4].toInt())
-        }
-        output.write(out.toByteArray())
-        output.flush()
-    }
-
-    private fun readWsTextFrame(input: InputStream): String? {
-        val b0 = input.read()
-        if (b0 == -1) return null
-        val b1 = input.read()
-        if (b1 == -1) return null
-        val masked = (b1 and 0x80) != 0
-        var length = (b1 and 0x7F).toLong()
-        if (length == 126L) {
-            val hi = input.read()
-            val lo = input.read()
-            if (hi == -1 || lo == -1) return null
-            length = ((hi shl 8) or lo).toLong()
-        } else if (length == 127L) {
-            length = 0L
-            for (i in 0 until 8) {
-                val b = input.read()
-                if (b == -1) return null
-                length = (length shl 8) or (b.toLong() and 0xFFL)
-            }
-        }
-        val mask = if (masked) {
-            ByteArray(4).also { m ->
-                for (i in 0 until 4) {
-                    val b = input.read()
-                    if (b == -1) return null
-                    m[i] = b.toByte()
-                }
-            }
+    private fun convertWatchUrlToStreamUrl(url: String): String {
+        val clean = url.trim()
+        return if (clean.endsWith("/watch", ignoreCase = true)) {
+            clean.substring(0, clean.length - 6) + "/stream"
         } else {
-            null
+            clean
         }
-        val safeLen = length.toInt().coerceAtMost(65536)
-        val data = ByteArray(safeLen)
-        var readTotal = 0
-        while (readTotal < safeLen) {
-            val r = input.read(data, readTotal, safeLen - readTotal)
-            if (r == -1) break
-            readTotal += r
-        }
-        if (mask != null) {
-            for (i in 0 until readTotal) {
-                data[i] = (data[i].toInt() xor mask[i % 4].toInt()).toByte()
-            }
-        }
-        return String(data, 0, readTotal, StandardCharsets.UTF_8)
     }
 
     suspend fun play(device: DlnaDevice): Result<Unit> = withContext(Dispatchers.IO) {
-        if (device.avTransportControlUrl.startsWith("lg-webos://")) {
-            return@withContext Result.success(Unit)
-        }
         val body = buildSoapEnvelope(
             device.avTransportServiceType,
             "Play",
@@ -758,9 +508,6 @@ class DlnaManager(private val context: Context) {
     }
 
     suspend fun pause(device: DlnaDevice): Result<Unit> = withContext(Dispatchers.IO) {
-        if (device.avTransportControlUrl.startsWith("lg-webos://")) {
-            return@withContext Result.success(Unit)
-        }
         val body = buildSoapEnvelope(
             device.avTransportServiceType,
             "Pause",
@@ -770,9 +517,6 @@ class DlnaManager(private val context: Context) {
     }
 
     suspend fun stop(device: DlnaDevice): Result<Unit> = withContext(Dispatchers.IO) {
-        if (device.avTransportControlUrl.startsWith("lg-webos://")) {
-            return@withContext Result.success(Unit)
-        }
         val body = buildSoapEnvelope(
             device.avTransportServiceType,
             "Stop",
@@ -783,9 +527,6 @@ class DlnaManager(private val context: Context) {
 
     suspend fun seekDelta(device: DlnaDevice, deltaSeconds: Int): Result<Unit> =
         withContext(Dispatchers.IO) {
-            if (device.avTransportControlUrl.startsWith("lg-webos://")) {
-                return@withContext Result.success(Unit)
-            }
             val posBody = buildSoapEnvelope(
                 device.avTransportServiceType,
                 "GetPositionInfo",
@@ -810,11 +551,7 @@ class DlnaManager(private val context: Context) {
             val seekBody = buildSoapEnvelope(
                 device.avTransportServiceType,
                 "Seek",
-                """
-                    <InstanceID>0</InstanceID>
-                    <Unit>REL_TIME</Unit>
-                    <Target>$formatted</Target>
-                """.trimIndent()
+                "<InstanceID>0</InstanceID><Unit>REL_TIME</Unit><Target>$formatted</Target>"
             )
             sendSoapAction(device.avTransportControlUrl, device.avTransportServiceType, "Seek", seekBody).map { }
         }
@@ -869,8 +606,9 @@ $innerXml
             conn = (URL(controlUrl).openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
                 doOutput = true
-                connectTimeout = 4000
-                readTimeout = 4000
+                connectTimeout = 5000
+                readTimeout = 5000
+                setRequestProperty("User-Agent", "UPnP/1.0 DLNADOC/1.50")
                 setRequestProperty("Content-Type", "text/xml; charset=\"utf-8\"")
                 setRequestProperty("SOAPACTION", "\"$serviceType#$action\"")
                 setFixedLengthStreamingMode(payload.size)
@@ -882,7 +620,7 @@ $innerXml
             if (code in 200..299) {
                 Result.success(text)
             } else {
-                Result.failure(IllegalStateException("DLNA HTTP $code"))
+                Result.failure(IllegalStateException("DLNA HTTP $code: $text"))
             }
         } catch (e: Exception) {
             Result.failure(e)

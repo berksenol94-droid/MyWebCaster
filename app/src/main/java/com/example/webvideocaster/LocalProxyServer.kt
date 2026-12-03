@@ -41,6 +41,12 @@ class LocalProxyServer(
 
     private val refererMap = ConcurrentHashMap<String, String>()
 
+    @Volatile
+    private var activeStreamUrl: String = ""
+
+    @Volatile
+    private var activeStreamReferer: String = ""
+
     private val playbackIdCounter = AtomicInteger(0)
     private val commandSeqCounter = AtomicInteger(0)
 
@@ -115,8 +121,10 @@ class LocalProxyServer(
         if (referer.isNotBlank()) {
             refererMap[originalVideoUrl] = referer
         }
-        val proxiedUrl = buildProxyUrl(originalVideoUrl, referer)
-        receiverMediaUrl = proxiedUrl
+        activeStreamUrl = originalVideoUrl
+        activeStreamReferer = referer
+        val streamUrl = buildStreamUrl(originalVideoUrl, referer)
+        receiverMediaUrl = streamUrl
         receiverMediaTitle = title
         receiverIsHls = isHls || originalVideoUrl.lowercase().contains(".m3u8")
         lastCommand = ""
@@ -136,8 +144,15 @@ class LocalProxyServer(
 
     fun getWatchUrl(): String = "http://${getLocalIpAddress()}:$port/watch"
 
-    fun buildProxyUrl(targetUrl: String, referer: String?): String {
-        val base = "http://${getLocalIpAddress()}:$port/proxy"
+    fun getStreamUrl(): String = "http://${getLocalIpAddress()}:$port/stream"
+
+    fun buildStreamUrl(targetUrl: String, referer: String?): String {
+        val ext = if (targetUrl.lowercase().substringBefore('?').endsWith(".m3u8")) {
+            "playlist.m3u8"
+        } else {
+            "video.mp4"
+        }
+        val base = "http://${getLocalIpAddress()}:$port/stream/$ext"
         val encodedUrl = URLEncoder.encode(targetUrl, "UTF-8")
         val refToUse = referer?.takeIf { it.isNotBlank() } ?: refererMap[targetUrl]
         return if (!refToUse.isNullOrBlank()) {
@@ -146,6 +161,10 @@ class LocalProxyServer(
         } else {
             "$base?url=$encodedUrl"
         }
+    }
+
+    fun buildProxyUrl(targetUrl: String, referer: String?): String {
+        return buildStreamUrl(targetUrl, referer)
     }
 
     fun getLocalIpAddress(): String {
@@ -196,7 +215,7 @@ class LocalProxyServer(
 
     private fun handleClient(socket: Socket) {
         try {
-            socket.soTimeout = 15000
+            socket.soTimeout = 20000
             val input = BufferedInputStream(socket.getInputStream())
             val output = socket.getOutputStream()
 
@@ -226,8 +245,8 @@ class LocalProxyServer(
             val path = fullTarget.substringBefore('?')
             val query = fullTarget.substringAfter('?', "")
 
-            when (path) {
-                "/", "/watch" -> {
+            when {
+                path == "/" || path == "/watch" -> {
                     val html = buildWatchHtml().toByteArray(StandardCharsets.UTF_8)
                     sendSimpleResponse(
                         output = output,
@@ -238,7 +257,7 @@ class LocalProxyServer(
                     )
                 }
 
-                "/status" -> {
+                path == "/status" -> {
                     val json = JSONObject().apply {
                         put("playbackId", playbackIdCounter.get())
                         put("url", receiverMediaUrl)
@@ -251,24 +270,28 @@ class LocalProxyServer(
                     sendSimpleResponse(output, "200 OK", "application/json; charset=utf-8", json)
                 }
 
-                "/proxy" -> {
+                path == "/proxy" || path == "/stream" || path.startsWith("/stream/") -> {
                     val params = parseQueryParams(query)
-                    val targetUrl = params["url"]
-                    if (targetUrl.isNullOrBlank()) {
+                    val targetUrl = params["url"]?.takeIf { it.isNotBlank() } ?: activeStreamUrl
+                    if (targetUrl.isBlank()) {
                         sendSimpleResponse(
                             output,
-                            "400 Bad Request",
+                            "404 Not Found",
                             "text/plain; charset=utf-8",
-                            "Missing url parameter".toByteArray(StandardCharsets.UTF_8)
+                            "No active stream URL".toByteArray(StandardCharsets.UTF_8)
                         )
                         return
                     }
-                    val refParam = params["ref"] ?: refererMap[targetUrl]
-                    handleProxyRequest(
+                    val refParam = params["ref"]?.takeIf { it.isNotBlank() }
+                        ?: refererMap[targetUrl]
+                        ?: activeStreamReferer
+                    handleDlnaStreamRequest(
                         method = method,
                         targetUrl = targetUrl,
                         referer = refParam,
                         rangeHeader = clientHeaders["range"],
+                        transferModeHeader = clientHeaders["transfermode.dlna.org"],
+                        getContentFeatures = clientHeaders["getcontentfeatures.dlna.org"],
                         output = output
                     )
                 }
@@ -291,106 +314,157 @@ class LocalProxyServer(
         }
     }
 
-    private fun handleProxyRequest(
+    private fun openUpstreamConnection(
+        url: String,
+        method: String,
+        referer: String?,
+        rangeHeader: String?
+    ): HttpURLConnection {
+        var currentUrl = url
+        for (hop in 0 until 6) {
+            val connection = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+                requestMethod = method
+                instanceFollowRedirects = false
+                connectTimeout = 10000
+                readTimeout = 25000
+                setRequestProperty("User-Agent", browserUserAgent)
+                setRequestProperty("Accept", "*/*")
+                if (!referer.isNullOrBlank()) {
+                    setRequestProperty("Referer", referer)
+                    try {
+                        val refUrl = URL(referer)
+                        setRequestProperty("Origin", "${refUrl.protocol}://${refUrl.authority}")
+                    } catch (_: Exception) {
+                    }
+                }
+                val cookie = try {
+                    CookieManager.getInstance().getCookie(currentUrl)
+                        ?: CookieManager.getInstance().getCookie(url)
+                } catch (_: Exception) {
+                    null
+                }
+                if (!cookie.isNullOrBlank()) {
+                    setRequestProperty("Cookie", cookie)
+                }
+                if (!rangeHeader.isNullOrBlank()) {
+                    setRequestProperty("Range", rangeHeader)
+                }
+            }
+            val code = connection.responseCode
+            if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                val location = connection.getHeaderField("Location")
+                connection.disconnect()
+                if (location.isNullOrBlank()) return connection
+                currentUrl = URL(URL(currentUrl), location).toString()
+                continue
+            }
+            return connection
+        }
+        throw IllegalStateException("Too many redirects")
+    }
+
+    private fun handleDlnaStreamRequest(
         method: String,
         targetUrl: String,
         referer: String?,
         rangeHeader: String?,
+        transferModeHeader: String?,
+        getContentFeatures: String?,
         output: OutputStream
     ) {
-        var currentUrl = targetUrl
         var conn: HttpURLConnection? = null
-
         try {
-            for (hop in 0 until 6) {
-                val connection = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
-                    requestMethod = if (method == "HEAD") "HEAD" else "GET"
-                    instanceFollowRedirects = false
-                    connectTimeout = 10000
-                    readTimeout = 20000
-                    setRequestProperty("User-Agent", browserUserAgent)
-                    setRequestProperty("Accept", "*/*")
-                    if (!referer.isNullOrBlank()) {
-                        setRequestProperty("Referer", referer)
-                        try {
-                            val refUrl = URL(referer)
-                            setRequestProperty("Origin", "${refUrl.protocol}://${refUrl.authority}")
-                        } catch (_: Exception) {
-                        }
-                    }
-                    val cookie = try {
-                        CookieManager.getInstance().getCookie(currentUrl)
-                            ?: CookieManager.getInstance().getCookie(targetUrl)
-                    } catch (_: Exception) {
-                        null
-                    }
-                    if (!cookie.isNullOrBlank()) {
-                        setRequestProperty("Cookie", cookie)
-                    }
-                    if (!rangeHeader.isNullOrBlank()) {
-                        setRequestProperty("Range", rangeHeader)
-                    }
-                }
+            val upstreamMethod = if (method == "HEAD") "HEAD" else "GET"
+            conn = openUpstreamConnection(targetUrl, upstreamMethod, referer, rangeHeader)
 
-                val code = connection.responseCode
-                if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
-                    val location = connection.getHeaderField("Location")
-                    connection.disconnect()
-                    if (location.isNullOrBlank()) break
-                    currentUrl = URL(URL(currentUrl), location).toString()
-                    continue
-                }
-                conn = connection
-                break
+            // Bazı video sunucuları HEAD isteğini 405 ile reddeder; bu durumda 1 baytlık GET ile başlıkları al
+            if (method == "HEAD" && conn.responseCode == 405) {
+                conn.disconnect()
+                conn = openUpstreamConnection(targetUrl, "GET", referer, "bytes=0-0")
             }
 
-            val finalConn = conn ?: run {
-                sendSimpleResponse(
-                    output,
-                    "502 Bad Gateway",
-                    "text/plain",
-                    "Redirect failed".toByteArray(StandardCharsets.UTF_8)
-                )
-                return
-            }
+            val finalConn = conn
+            val finalUrl = finalConn.url.toString()
+            var code = finalConn.responseCode
+            var statusMessage = finalConn.responseMessage ?: "OK"
 
-            val code = finalConn.responseCode
-            val statusMessage = finalConn.responseMessage ?: "OK"
-            val upstreamContentType = finalConn.contentType ?: inferContentType(currentUrl)
-            val isM3u8 = currentUrl.lowercase().substringBefore('?').endsWith(".m3u8") ||
-                upstreamContentType.contains("mpegurl", ignoreCase = true)
+            val rawType = finalConn.contentType
+            val resolvedContentType = resolveMediaContentType(finalUrl, rawType)
+            val isM3u8 = finalUrl.lowercase().substringBefore('?').endsWith(".m3u8") ||
+                resolvedContentType.contains("mpegurl", ignoreCase = true)
 
             if (isM3u8 && code in 200..299 && method != "HEAD") {
                 val rawPlaylist = finalConn.inputStream.bufferedReader(StandardCharsets.UTF_8).use {
                     it.readText()
                 }
-                val rewritten = rewriteM3u8Playlist(rawPlaylist, currentUrl, referer)
+                val rewritten = rewriteM3u8Playlist(rawPlaylist, finalUrl, referer)
                 val bytes = rewritten.toByteArray(StandardCharsets.UTF_8)
-                sendSimpleResponse(
-                    output,
-                    "200 OK",
-                    "application/vnd.apple.mpegurl; charset=utf-8",
-                    bytes
+                sendDlnaOkResponse(
+                    output = output,
+                    contentType = "application/vnd.apple.mpegurl; charset=utf-8",
+                    body = bytes,
+                    isSeekable = false
                 )
                 return
             }
 
+            var contentLengthHeader = finalConn.getHeaderField("Content-Length")
+            var contentRangeHeader = finalConn.getHeaderField("Content-Range")
+            var skipBytes = 0L
+
+            // İstemci HEAD attıysa ve 405 fallback nedeniyle 206 geldiyse 200 + tam dosya boyutu dön
+            if (method == "HEAD" && code == 206 && !contentRangeHeader.isNullOrBlank()) {
+                val totalLen = contentRangeHeader.substringAfter('/', "").trim()
+                if (totalLen.toLongOrNull() != null) {
+                    code = 200
+                    statusMessage = "OK"
+                    contentLengthHeader = totalLen
+                    contentRangeHeader = null
+                }
+            }
+
+            // İstemci Range (ör. bytes=1024-) istediyse ancak uzak sunucu 200 döndüyse 206 Partial Content sentezle
+            if (method != "HEAD" && code == 200 && !rangeHeader.isNullOrBlank()) {
+                val parsedRange = parseByteRange(rangeHeader)
+                val totalLen = contentLengthHeader?.toLongOrNull() ?: -1L
+                if (parsedRange != null && totalLen > 0L) {
+                    val start = parsedRange.first.coerceIn(0L, totalLen - 1)
+                    val end = (parsedRange.second ?: (totalLen - 1)).coerceIn(start, totalLen - 1)
+                    skipBytes = start
+                    code = 206
+                    statusMessage = "Partial Content"
+                    contentLengthHeader = (end - start + 1).toString()
+                    contentRangeHeader = "bytes $start-$end/$totalLen"
+                }
+            }
+
+            val dlnaMode = transferModeHeader?.takeIf { it.isNotBlank() } ?: "Streaming"
+            val dlnaFeatures = if (isM3u8) {
+                "DLNA.ORG_OP=00;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000"
+            } else {
+                "DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000"
+            }
+
             val headerBuilder = StringBuilder().apply {
                 append("HTTP/1.1 $code $statusMessage\r\n")
-                append("Content-Type: $upstreamContentType\r\n")
-                val contentLength = finalConn.getHeaderField("Content-Length")
-                if (!contentLength.isNullOrBlank()) {
-                    append("Content-Length: $contentLength\r\n")
+                append("Content-Type: $resolvedContentType\r\n")
+                if (!contentLengthHeader.isNullOrBlank()) {
+                    append("Content-Length: $contentLengthHeader\r\n")
                 }
-                val contentRange = finalConn.getHeaderField("Content-Range")
-                if (!contentRange.isNullOrBlank()) {
-                    append("Content-Range: $contentRange\r\n")
+                if (!contentRangeHeader.isNullOrBlank()) {
+                    append("Content-Range: $contentRangeHeader\r\n")
                 }
                 append("Accept-Ranges: bytes\r\n")
+                append("transferMode.dlna.org: $dlnaMode\r\n")
+                if (getContentFeatures == null || getContentFeatures == "1") {
+                    append("contentFeatures.dlna.org: $dlnaFeatures\r\n")
+                } else {
+                    append("contentFeatures.dlna.org: $dlnaFeatures\r\n")
+                }
+                append("realTimeInfo.dlna.org: DLNA.ORG_TLAG=*\r\n")
                 append("Access-Control-Allow-Origin: *\r\n")
                 append("Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n")
                 append("Access-Control-Allow-Headers: *\r\n")
-                append("Cache-Control: no-cache\r\n")
                 append("Connection: close\r\n\r\n")
             }
 
@@ -401,18 +475,56 @@ class LocalProxyServer(
 
             val upstreamStream = if (code in 200..299) finalConn.inputStream else finalConn.errorStream
             if (upstreamStream != null) {
-                val buffer = ByteArray(16384)
+                if (skipBytes > 0L) {
+                    var remainingToSkip = skipBytes
+                    val skipBuf = ByteArray(8192)
+                    while (remainingToSkip > 0L) {
+                        val toRead = minOf(remainingToSkip, skipBuf.size.toLong()).toInt()
+                        val skipped = upstreamStream.read(skipBuf, 0, toRead)
+                        if (skipped == -1) break
+                        remainingToSkip -= skipped
+                    }
+                }
+
+                val maxBytesToSend = if (code == 206) contentLengthHeader?.toLongOrNull() else null
+                var sentSoFar = 0L
+                val buffer = ByteArray(32768)
+
                 while (true) {
-                    val read = upstreamStream.read(buffer)
+                    val allowed = if (maxBytesToSend != null) {
+                        val rem = maxBytesToSend - sentSoFar
+                        if (rem <= 0L) break
+                        minOf(rem, buffer.size.toLong()).toInt()
+                    } else {
+                        buffer.size
+                    }
+                    val read = upstreamStream.read(buffer, 0, allowed)
                     if (read == -1) break
                     output.write(buffer, 0, read)
+                    sentSoFar += read
                 }
                 output.flush()
             }
         } catch (_: Exception) {
         } finally {
-            conn?.disconnect()
+            try {
+                conn?.disconnect()
+            } catch (_: Exception) {
+            }
         }
+    }
+
+    private fun parseByteRange(rangeHeader: String): Pair<Long, Long?>? {
+        val value = rangeHeader.trim()
+        if (!value.startsWith("bytes=", ignoreCase = true)) return null
+        val spec = value.substring(6).substringBefore(',').trim()
+        val dashIdx = spec.indexOf('-')
+        if (dashIdx < 0) return null
+        val startPart = spec.substring(0, dashIdx).trim()
+        val endPart = spec.substring(dashIdx + 1).trim()
+        val start = startPart.toLongOrNull() ?: return null
+        val end = if (endPart.isNotEmpty()) endPart.toLongOrNull() else null
+        return start to end
     }
 
     private fun rewriteM3u8Playlist(playlist: String, baseUrl: String, referer: String?): String {
@@ -428,25 +540,27 @@ class LocalProxyServer(
                     uriRegex.replace(line) { match ->
                         val rel = match.groupValues[1]
                         val abs = URL(base, rel).toString()
-                        val proxied = buildProxyUrl(abs, referer)
+                        val proxied = buildStreamUrl(abs, referer)
                         "URI=\"$proxied\""
                     }
                 }
                 else -> {
                     val abs = URL(base, trimmed).toString()
-                    buildProxyUrl(abs, referer)
+                    buildStreamUrl(abs, referer)
                 }
             }
         }
     }
 
-    private fun inferContentType(url: String): String {
-        val lower = url.lowercase().substringBefore('?')
+    private fun resolveMediaContentType(url: String, upstreamContentType: String?): String {
+        val cleanUpstream = upstreamContentType?.substringBefore(';')?.trim()?.lowercase()
+        val lowerUrl = url.lowercase().substringBefore('?')
         return when {
-            lower.endsWith(".m3u8") -> "application/vnd.apple.mpegurl"
-            lower.endsWith(".ts") -> "video/MP2T"
-            lower.endsWith(".mp4") -> "video/mp4"
-            else -> "application/octet-stream"
+            lowerUrl.endsWith(".m3u8") -> "application/vnd.apple.mpegurl"
+            lowerUrl.endsWith(".ts") -> "video/MP2T"
+            lowerUrl.endsWith(".mp4") -> "video/mp4"
+            cleanUpstream.isNullOrBlank() || cleanUpstream == "application/octet-stream" -> "video/mp4"
+            else -> upstreamContentType
         }
     }
 
@@ -482,6 +596,31 @@ class LocalProxyServer(
             }
             baos.write(b)
         }
+    }
+
+    private fun sendDlnaOkResponse(
+        output: OutputStream,
+        contentType: String,
+        body: ByteArray,
+        isSeekable: Boolean
+    ) {
+        val opFlag = if (isSeekable) "01" else "00"
+        val headers = buildString {
+            append("HTTP/1.1 200 OK\r\n")
+            append("Content-Type: $contentType\r\n")
+            append("Content-Length: ${body.size}\r\n")
+            append("Accept-Ranges: bytes\r\n")
+            append("transferMode.dlna.org: Streaming\r\n")
+            append("contentFeatures.dlna.org: DLNA.ORG_OP=$opFlag;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000\r\n")
+            append("Access-Control-Allow-Origin: *\r\n")
+            append("Cache-Control: no-cache\r\n")
+            append("Connection: close\r\n\r\n")
+        }
+        output.write(headers.toByteArray(StandardCharsets.UTF_8))
+        if (body.isNotEmpty()) {
+            output.write(body)
+        }
+        output.flush()
     }
 
     private fun sendSimpleResponse(
@@ -526,104 +665,33 @@ class LocalProxyServer(
   <script src="https://cdn.jsdelivr.net/npm/hls.js@1/dist/hls.min.js"></script>
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; }
-    html, body {
-      width: 100%; height: 100%; background: #000000; color: #ffffff;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-      overflow: hidden;
-    }
-    #player {
-      position: fixed; inset: 0; width: 100vw; height: 100vh;
-      background: #000000; object-fit: contain;
-    }
-    #waiting {
-      position: fixed; inset: 0; display: flex; flex-direction: column;
-      align-items: center; justify-content: center; text-align: center;
-      background: #000000; padding: 24px; z-index: 10;
-    }
-    #waiting h1 { font-size: 26px; margin-bottom: 10px; }
-    #waiting p { color: #aaaaaa; font-size: 16px; }
-    .addr {
-      margin-top: 16px; padding: 10px 18px; border-radius: 8px;
-      background: #141414; color: #03DAC5; font-family: monospace; font-size: 18px;
-    }
-    #titleToast {
-      position: fixed; top: 18px; left: 22px; right: 22px; z-index: 20;
-      pointer-events: none; opacity: 0; transition: opacity 0.3s;
-      font-size: 20px; font-weight: 600; text-shadow: 0 2px 8px #000000;
-    }
+    html, body { width: 100%; height: 100%; background: #000000; color: #ffffff; overflow: hidden; }
+    #player { position: fixed; inset: 0; width: 100vw; height: 100vh; background: #000000; object-fit: contain; }
+    #waiting { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; background: #000000; padding: 24px; z-index: 10; font-family: sans-serif; }
   </style>
 </head>
 <body>
   <div id="waiting">
     <h1>Web Video Caster TV</h1>
-    <p>Telefondan yayın bekleniyor...</p>
-    <div class="addr">$watchAddr</div>
+    <p>$watchAddr</p>
   </div>
-  <div id="titleToast"></div>
   <video id="player" autoplay playsinline controls></video>
-
   <script>
     const video = document.getElementById('player');
     const waiting = document.getElementById('waiting');
-    const titleToast = document.getElementById('titleToast');
     let hls = null;
     let lastPlaybackId = $initialPlaybackId;
     let lastCommandSeq = -1;
 
-    function showTitle(title) {
-      if (!title) return;
-      titleToast.textContent = title;
-      titleToast.style.opacity = '1';
-      setTimeout(() => { titleToast.style.opacity = '0'; }, 4000);
-    }
-
-    function forceAutoPlay() {
-      const p = video.play();
-      if (p && typeof p.catch === 'function') {
-        p.catch(() => {
-          video.muted = true;
-          video.play().catch(() => {});
-        });
-      }
-    }
-
     function playStream(url, title, isHls) {
       if (hls) { hls.destroy(); hls = null; }
-      if (!url) {
-        video.removeAttribute('src');
-        video.load();
-        waiting.style.display = 'flex';
-        return;
-      }
+      if (!url) { video.removeAttribute('src'); video.load(); waiting.style.display = 'flex'; return; }
       waiting.style.display = 'none';
-      showTitle(title);
-
-      const useHls = isHls || url.toLowerCase().includes('.m3u8');
-      if (useHls && window.Hls && Hls.isSupported()) {
-        hls = new Hls({ enableWorker: true });
-        hls.loadSource(url);
-        hls.attachMedia(video);
-        hls.on(Hls.Events.MANIFEST_PARSED, () => {
-          forceAutoPlay();
-        });
+      if ((isHls || url.toLowerCase().includes('.m3u8')) && window.Hls && Hls.isSupported()) {
+        hls = new Hls(); hls.loadSource(url); hls.attachMedia(video);
+        hls.on(Hls.Events.MANIFEST_PARSED, () => video.play().catch(() => {}));
       } else {
-        video.src = url;
-        forceAutoPlay();
-      }
-    }
-
-    function handleCommand(cmd, val) {
-      if (cmd === 'play') {
-        forceAutoPlay();
-      } else if (cmd === 'pause') {
-        video.pause();
-      } else if (cmd === 'seek_delta') {
-        video.currentTime = Math.max(0, (video.currentTime || 0) + (val || 0));
-      } else if (cmd === 'volume_delta') {
-        video.muted = false;
-        video.volume = Math.min(1, Math.max(0, (video.volume || 1) + (val || 0)));
-      } else if (cmd === 'stop') {
-        playStream('', '', false);
+        video.src = url; video.play().catch(() => {});
       }
     }
 
@@ -638,7 +706,10 @@ class LocalProxyServer(
         }
         if (data.commandSeq !== lastCommandSeq) {
           if (lastCommandSeq !== -1) {
-            handleCommand(data.command, data.commandValue);
+            if (data.command === 'play') video.play().catch(() => {});
+            else if (data.command === 'pause') video.pause();
+            else if (data.command === 'seek_delta') video.currentTime = Math.max(0, (video.currentTime || 0) + (data.commandValue || 0));
+            else if (data.command === 'stop') playStream('', '', false);
           }
           lastCommandSeq = data.commandSeq;
         }
