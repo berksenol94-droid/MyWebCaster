@@ -14,6 +14,7 @@ import java.net.InetAddress
 import java.net.SocketTimeoutException
 import java.net.URL
 import java.nio.charset.StandardCharsets
+import java.util.Locale
 import javax.xml.parsers.DocumentBuilderFactory
 
 data class DlnaDevice(
@@ -41,10 +42,11 @@ class DlnaManager(private val context: Context) {
             var socket: DatagramSocket? = null
 
             try {
-                socket = DatagramSocket(0).apply {
+                val activeSocket = DatagramSocket(0).apply {
                     broadcast = true
                     soTimeout = 750
                 }
+                socket = activeSocket
 
                 val multicastAddr = InetAddress.getByName("239.255.255.250")
                 val searchTargets = listOf(
@@ -52,37 +54,19 @@ class DlnaManager(private val context: Context) {
                     "ssdp:all"
                 )
 
-                fun sendSearchPackets() {
-                    for (st in searchTargets) {
-                        val query = buildString {
-                            append("M-SEARCH * HTTP/1.1\r\n")
-                            append("HOST: 239.255.255.250:1900\r\n")
-                            append("MAN: \"ssdp:discover\"\r\n")
-                            append("MX: 2\r\n")
-                            append("ST: $st\r\n")
-                            append("\r\n")
-                        }
-                        val bytes = query.toByteArray(StandardCharsets.UTF_8)
-                        val packet = DatagramPacket(bytes, bytes.size, multicastAddr, 1900)
-                        try {
-                            socket.send(packet)
-                        } catch (_: Exception) {
-                        }
-                    }
-                }
-
-                sendSearchPackets()
+                sendSearchPackets(activeSocket, multicastAddr, searchTargets)
                 val startTime = System.currentTimeMillis()
                 var sentSecondWave = false
                 val buffer = ByteArray(4096)
 
                 while (System.currentTimeMillis() - startTime < scanDurationMs) {
-                        sendSearchPackets()
+                    if (!sentSecondWave && System.currentTimeMillis() - startTime > 700) {
+                        sendSearchPackets(activeSocket, multicastAddr, searchTargets)
                         sentSecondWave = true
                     }
                     try {
                         val responsePacket = DatagramPacket(buffer, buffer.size)
-                        socket.receive(responsePacket)
+                        activeSocket.receive(responsePacket)
                         val responseText = String(
                             responsePacket.data,
                             0,
@@ -97,6 +81,7 @@ class DlnaManager(private val context: Context) {
                         break
                     }
                 }
+            } catch (_: Exception) {
             } finally {
                 try {
                     socket?.close()
@@ -115,11 +100,37 @@ class DlnaManager(private val context: Context) {
                 val device = fetchAndParseDeviceDescription(loc)
                 if (device != null) {
                     val key = device.udn.ifBlank { device.avTransportControlUrl }
-                    devicesByKey.putIfAbsent(key, device)
+                    if (!devicesByKey.containsKey(key)) {
+                        devicesByKey[key] = device
+                    }
                 }
             }
             devicesByKey.values.toList()
         }
+
+    private fun sendSearchPackets(
+        socket: DatagramSocket,
+        multicastAddr: InetAddress,
+        searchTargets: List<String>
+    ) {
+        for (st in searchTargets) {
+            val query = buildString {
+                append("M-SEARCH * HTTP/1.1\r\n")
+                append("HOST: 239.255.255.250:1900\r\n")
+                append("MAN: \"ssdp:discover\"\r\n")
+                append("MX: 2\r\n")
+                append("ST: ")
+                append(st)
+                append("\r\n\r\n")
+            }
+            val bytes = query.toByteArray(StandardCharsets.UTF_8)
+            val packet = DatagramPacket(bytes, bytes.size, multicastAddr, 1900)
+            try {
+                socket.send(packet)
+            } catch (_: Exception) {
+            }
+        }
+    }
 
     private fun parseLocationHeader(ssdpResponse: String): String? {
         val lines = ssdpResponse.split("\r\n", "\n")
@@ -146,6 +157,7 @@ class DlnaManager(private val context: Context) {
                 connectTimeout = 3000
                 readTimeout = 3000
             }
+            if (conn.responseCode !in 200..299) return null
             val xml = conn.inputStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
 
             val factory = DocumentBuilderFactory.newInstance().apply {
@@ -207,6 +219,7 @@ class DlnaManager(private val context: Context) {
             val local = node.localName ?: node.nodeName.substringAfter(':')
             if (local.equals(tagName, ignoreCase = true)) {
                 val text = node.textContent?.trim()
+                if (!text.isNullOrEmpty()) return text
             }
         }
         return null
@@ -401,7 +414,8 @@ $innerXml
     }
 
     private fun extractXmlTagValue(xml: String, tag: String): String? {
-        val regex = Regex("<(?:\w+:)?$tag[^>]*>(.*?)</(?:\w+:)?$tag>", RegexOption.DOT_MATCHES_ALL)
+        val pattern = "<(?:\\w+:)?$tag[^>]*>(.*?)</(?:\\w+:)?$tag>"
+        val regex = Regex(pattern, RegexOption.DOT_MATCHES_ALL)
         return regex.find(xml)?.groupValues?.getOrNull(1)?.trim()
     }
 
@@ -419,7 +433,7 @@ $innerXml
         val h = safe / 3600
         val m = (safe % 3600) / 60
         val s = safe % 60
-        return String.format("%02d:%02d:%02d", h, m, s)
+        return String.format(Locale.US, "%02d:%02d:%02d", h, m, s)
     }
 
     private fun escapeXml(input: String): String {

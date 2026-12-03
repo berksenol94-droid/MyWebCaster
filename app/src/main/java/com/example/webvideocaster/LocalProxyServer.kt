@@ -18,6 +18,7 @@ import java.net.URL
 import java.net.URLDecoder
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -74,6 +75,7 @@ class LocalProxyServer(
                         val client = socket.accept()
                         workerPool?.execute { handleClient(client) }
                     } catch (_: Exception) {
+                        if (!isRunning) break
                     }
                 }
             } catch (_: Exception) {
@@ -134,6 +136,7 @@ class LocalProxyServer(
         val base = "http://${getLocalIpAddress()}:$port/proxy"
         val encodedUrl = URLEncoder.encode(targetUrl, "UTF-8")
         val refToUse = referer?.takeIf { it.isNotBlank() } ?: refererMap[targetUrl]
+        return if (!refToUse.isNullOrBlank()) {
             val encodedRef = URLEncoder.encode(refToUse, "UTF-8")
             "$base?url=$encodedUrl&ref=$encodedRef"
         } else {
@@ -147,16 +150,22 @@ class LocalProxyServer(
             val candidates = mutableListOf<Pair<String, String>>()
             while (interfaces.hasMoreElements()) {
                 val nif = interfaces.nextElement()
+                if (!nif.isUp || nif.isLoopback) continue
                 val addrs = nif.inetAddresses
                 while (addrs.hasMoreElements()) {
                     val addr = addrs.nextElement()
-                        candidates.add(nif.name.lowercase() to (addr.hostAddress ?: continue))
+                    if (addr is Inet4Address && !addr.isLoopbackAddress && addr.isSiteLocalAddress) {
+                        val hostAddr = addr.hostAddress
+                        if (hostAddr != null) {
+                            candidates.add(nif.name.lowercase() to hostAddr)
+                        }
                     }
                 }
             }
             val preferred = candidates.firstOrNull { (name, _) ->
                 name.startsWith("wlan") || name.startsWith("ap") || name.startsWith("eth")
             } ?: candidates.firstOrNull { (name, _) ->
+                !name.startsWith("tun") && !name.startsWith("rmnet")
             } ?: candidates.firstOrNull()
             if (preferred != null) return preferred.second
         } catch (_: Exception) {
@@ -168,6 +177,7 @@ class LocalProxyServer(
             val ipInt = wm.connectionInfo.ipAddress
             if (ipInt != 0) {
                 return String.format(
+                    Locale.US,
                     "%d.%d.%d.%d",
                     ipInt and 0xff,
                     ipInt shr 8 and 0xff,
@@ -306,6 +316,7 @@ class LocalProxyServer(
                     readTimeout = 20000
                     setRequestProperty("User-Agent", browserUserAgent)
                     setRequestProperty("Accept", "*/*")
+                    if (!referer.isNullOrBlank()) {
                         setRequestProperty("Referer", referer)
                         try {
                             val refUrl = URL(referer)
@@ -319,14 +330,16 @@ class LocalProxyServer(
                     } catch (_: Exception) {
                         null
                     }
+                    if (!cookie.isNullOrBlank()) {
                         setRequestProperty("Cookie", cookie)
                     }
+                    if (!rangeHeader.isNullOrBlank()) {
                         setRequestProperty("Range", rangeHeader)
                     }
                 }
 
                 val code = connection.responseCode
-                if (code in listOf(301, 302, 303, 307, 308)) {
+                if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
                     val location = connection.getHeaderField("Location")
                     connection.disconnect()
                     if (location.isNullOrBlank()) break
@@ -372,9 +385,11 @@ class LocalProxyServer(
                 append("HTTP/1.1 $code $statusMessage\r\n")
                 append("Content-Type: $upstreamContentType\r\n")
                 val contentLength = finalConn.getHeaderField("Content-Length")
+                if (!contentLength.isNullOrBlank()) {
                     append("Content-Length: $contentLength\r\n")
                 }
                 val contentRange = finalConn.getHeaderField("Content-Range")
+                if (!contentRange.isNullOrBlank()) {
                     append("Content-Range: $contentRange\r\n")
                 }
                 append("Accept-Ranges: bytes\r\n")
@@ -408,7 +423,7 @@ class LocalProxyServer(
 
     private fun rewriteM3u8Playlist(playlist: String, baseUrl: String, referer: String?): String {
         val base = URL(baseUrl)
-        val uriRegex = Regex("""URI="([^"]+)"""")
+        val uriRegex = Regex("URI=\"([^\"]+)\"")
         val lines = playlist.split("\n")
         return lines.joinToString("\n") { rawLine ->
             val line = rawLine.trimEnd('\r')
@@ -420,7 +435,7 @@ class LocalProxyServer(
                         val rel = match.groupValues[1]
                         val abs = URL(base, rel).toString()
                         val proxied = buildProxyUrl(abs, referer)
-                        """URI="$proxied""""
+                        "URI=\"$proxied\""
                     }
                 }
                 else -> {
@@ -503,6 +518,7 @@ class LocalProxyServer(
     private fun buildWebReceiverHtml(): String {
         val receiverAddr = getReceiverUrl()
         return """
+<!DOCTYPE html>
 <html lang="tr">
 <head>
   <meta charset="UTF-8" />
@@ -559,6 +575,7 @@ class LocalProxyServer(
     let lastCommandSeq = -1;
 
     function showTitleBriefly(title) {
+      if (!title) return;
       titleBar.textContent = title;
       titleBar.style.opacity = '1';
       setTimeout(() => { titleBar.style.opacity = '0'; }, 4000);
@@ -566,6 +583,7 @@ class LocalProxyServer(
 
     function loadMedia(url, title, isHls) {
       if (hls) { hls.destroy(); hls = null; }
+      if (!url) {
         video.removeAttribute('src');
         video.load();
         overlay.style.display = 'flex';
@@ -604,6 +622,7 @@ class LocalProxyServer(
     async function pollStatus() {
       try {
         const res = await fetch('/status?_=' + Date.now());
+        if (!res.ok) return;
         const data = await res.json();
         if (data.playbackId !== lastPlaybackId) {
           lastPlaybackId = data.playbackId;
