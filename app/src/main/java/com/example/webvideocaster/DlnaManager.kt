@@ -2,19 +2,35 @@ package com.example.webvideocaster
 
 import android.content.Context
 import android.net.wifi.WifiManager
+import android.util.Base64
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
 import org.w3c.dom.Element
 import org.xml.sax.InputSource
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
+import java.io.OutputStream
 import java.io.StringReader
 import java.net.DatagramPacket
-import java.net.DatagramSocket
 import java.net.HttpURLConnection
+import java.net.Inet4Address
 import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.MulticastSocket
+import java.net.NetworkInterface
+import java.net.Socket
 import java.net.SocketTimeoutException
 import java.net.URL
 import java.nio.charset.StandardCharsets
+import java.security.SecureRandom
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import javax.xml.parsers.DocumentBuilderFactory
 
 data class DlnaDevice(
@@ -29,6 +45,11 @@ data class DlnaDevice(
 
 class DlnaManager(private val context: Context) {
 
+    private data class ActiveWifiInterface(
+        val networkInterface: NetworkInterface,
+        val address: Inet4Address
+    )
+
     suspend fun discoverDevices(scanDurationMs: Long = 3500L): List<DlnaDevice> =
         withContext(Dispatchers.IO) {
             val wifiManager =
@@ -38,55 +59,36 @@ class DlnaManager(private val context: Context) {
                 acquire()
             }
 
-            val locationUrls = linkedSetOf<String>()
-            var socket: DatagramSocket? = null
+            val activeInterfaces = findActiveWifiInterfaces()
+            val localIpStrings = activeInterfaces.mapNotNull { it.address.hostAddress }.toSet()
+            val locationUrls = ConcurrentHashMap.newKeySet<String>()
+            val openPortsByIp = ConcurrentHashMap<String, MutableSet<Int>>()
 
             try {
-                val activeSocket = DatagramSocket(0).apply {
-                    broadcast = true
-                    soTimeout = 750
-                }
-                socket = activeSocket
-
-                val multicastAddr = InetAddress.getByName("239.255.255.250")
-                val searchTargets = listOf(
-                    "urn:schemas-upnp-org:device:MediaRenderer:1",
-                    "ssdp:all"
-                )
-
-                sendSearchPackets(activeSocket, multicastAddr, searchTargets)
-                val startTime = System.currentTimeMillis()
-                var sentSecondWave = false
-                val buffer = ByteArray(4096)
-
-                while (System.currentTimeMillis() - startTime < scanDurationMs) {
-                    if (!sentSecondWave && System.currentTimeMillis() - startTime > 700) {
-                        sendSearchPackets(activeSocket, multicastAddr, searchTargets)
-                        sentSecondWave = true
-                    }
-                    try {
-                        val responsePacket = DatagramPacket(buffer, buffer.size)
-                        activeSocket.receive(responsePacket)
-                        val responseText = String(
-                            responsePacket.data,
-                            0,
-                            responsePacket.length,
-                            StandardCharsets.UTF_8
-                        )
-                        parseLocationHeader(responseText)?.let { loc ->
-                            locationUrls.add(loc)
+                coroutineScope {
+                    val ssdpJobs = activeInterfaces.map { iface ->
+                        async {
+                            runSsdpOnInterface(iface, scanDurationMs, locationUrls)
                         }
-                    } catch (_: SocketTimeoutException) {
-                    } catch (_: Exception) {
-                        break
                     }
+
+                    val subnetPrefixes = activeInterfaces
+                        .mapNotNull { it.address.hostAddress }
+                        .mapNotNull { ip ->
+                            val lastDot = ip.lastIndexOf('.')
+                            if (lastDot > 0) ip.substring(0, lastDot + 1) else null
+                        }
+                        .ifEmpty { listOf("192.168.1.") }
+                        .distinct()
+
+                    val tcpJob = async {
+                        scanSubnetsTcp(subnetPrefixes, localIpStrings, openPortsByIp)
+                    }
+
+                    ssdpJobs.awaitAll()
+                    tcpJob.await()
                 }
-            } catch (_: Exception) {
             } finally {
-                try {
-                    socket?.close()
-                } catch (_: Exception) {
-                }
                 if (multicastLock.isHeld) {
                     try {
                         multicastLock.release()
@@ -96,39 +98,251 @@ class DlnaManager(private val context: Context) {
             }
 
             val devicesByKey = linkedMapOf<String, DlnaDevice>()
+            val discoveredNamesByIp = mutableMapOf<String, String>()
+            val coveredIps = mutableSetOf<String>()
+
             for (loc in locationUrls) {
-                val device = fetchAndParseDeviceDescription(loc)
-                if (device != null) {
-                    val key = device.udn.ifBlank { device.avTransportControlUrl }
-                    if (!devicesByKey.containsKey(key)) {
-                        devicesByKey[key] = device
+                val parsed = fetchAndParseLocation(loc)
+                if (parsed != null) {
+                    val hostIp = extractHost(loc)
+                    if (!hostIp.isNullOrBlank() && parsed.friendlyName.isNotBlank()) {
+                        discoveredNamesByIp.putIfAbsent(hostIp, parsed.friendlyName)
+                    }
+                    if (parsed.device != null) {
+                        val key = parsed.device.udn.ifBlank { parsed.device.avTransportControlUrl }
+                        if (!devicesByKey.containsKey(key)) {
+                            devicesByKey[key] = parsed.device
+                            if (!hostIp.isNullOrBlank()) coveredIps.add(hostIp)
+                        }
                     }
                 }
             }
+
+            // TCP port taramasında bulunan cihazları işle
+            for ((ip, ports) in openPortsByIp) {
+                if (coveredIps.contains(ip)) continue
+
+                // 1400 / 8080 / 9197 açık ise bilinen UPnP XML yollarını dene
+                val upnpCandidateUrls = buildList {
+                    if (ports.contains(1400)) add("http://$ip:1400/xml/device_description.xml")
+                    if (ports.contains(9197)) add("http://$ip:9197/dmr")
+                    if (ports.contains(8080)) {
+                        add("http://$ip:8080/description.xml")
+                        add("http://$ip:8080/dmr.xml")
+                    }
+                    if (ports.contains(8008)) add("http://$ip:8008/ssdp/device-desc.xml")
+                }
+
+                var resolvedDevice: DlnaDevice? = null
+                for (candidateUrl in upnpCandidateUrls) {
+                    val parsed = fetchAndParseLocation(candidateUrl)
+                    if (parsed != null) {
+                        if (parsed.friendlyName.isNotBlank()) {
+                            discoveredNamesByIp.putIfAbsent(ip, parsed.friendlyName)
+                        }
+                        if (parsed.device != null) {
+                            resolvedDevice = parsed.device
+                            break
+                        }
+                    }
+                }
+
+                if (resolvedDevice != null) {
+                    val key = resolvedDevice.udn.ifBlank { resolvedDevice.avTransportControlUrl }
+                    if (!devicesByKey.containsKey(key)) {
+                        devicesByKey[key] = resolvedDevice
+                        coveredIps.add(ip)
+                    }
+                    continue
+                }
+
+                // LG webOS TV (3000 / 3001 portu açık) -> Doğrudan listeye ekle
+                if (ports.contains(3000) || ports.contains(3001)) {
+                    val port = if (ports.contains(3000)) 3000 else 3001
+                    val tvName = discoveredNamesByIp[ip] ?: "LG webOS TV ($ip)"
+                    val lgDevice = DlnaDevice(
+                        udn = "lg-webos-$ip",
+                        friendlyName = tvName,
+                        locationUrl = "http://$ip:$port",
+                        avTransportControlUrl = "lg-webos://$ip:$port",
+                        avTransportServiceType = "urn:lge-com:service:webos-ssap:1",
+                        renderingControlUrl = null,
+                        renderingServiceType = null
+                    )
+                    devicesByKey[lgDevice.udn] = lgDevice
+                    coveredIps.add(ip)
+                }
+            }
+
             devicesByKey.values.toList()
         }
 
-    private fun sendSearchPackets(
-        socket: DatagramSocket,
-        multicastAddr: InetAddress,
-        searchTargets: List<String>
-    ) {
-        for (st in searchTargets) {
-            val query = buildString {
-                append("M-SEARCH * HTTP/1.1\r\n")
-                append("HOST: 239.255.255.250:1900\r\n")
-                append("MAN: \"ssdp:discover\"\r\n")
-                append("MX: 2\r\n")
-                append("ST: ")
-                append(st)
-                append("\r\n\r\n")
+    private fun findActiveWifiInterfaces(): List<ActiveWifiInterface> {
+        val all = mutableListOf<ActiveWifiInterface>()
+        try {
+            val interfaces = NetworkInterface.getNetworkInterfaces() ?: return emptyList()
+            while (interfaces.hasMoreElements()) {
+                val nif = interfaces.nextElement()
+                if (!nif.isUp || nif.isLoopback) continue
+                val name = nif.name.lowercase()
+                if (name.startsWith("rmnet") || name.startsWith("ccmni") ||
+                    name.startsWith("tun") || name.startsWith("dummy")
+                ) {
+                    continue
+                }
+                val addrs = nif.inetAddresses
+                while (addrs.hasMoreElements()) {
+                    val addr = addrs.nextElement()
+                    if (addr is Inet4Address && !addr.isLoopbackAddress && addr.isSiteLocalAddress) {
+                        all.add(ActiveWifiInterface(nif, addr))
+                    }
+                }
             }
-            val bytes = query.toByteArray(StandardCharsets.UTF_8)
-            val packet = DatagramPacket(bytes, bytes.size, multicastAddr, 1900)
+        } catch (_: Exception) {
+        }
+
+        val wifiOnly = all.filter {
+            val name = it.networkInterface.name.lowercase()
+            name.startsWith("wlan") || name.startsWith("ap") || name.startsWith("eth")
+        }
+        return wifiOnly.ifEmpty { all }
+    }
+
+    private fun runSsdpOnInterface(
+        iface: ActiveWifiInterface,
+        scanDurationMs: Long,
+        locationUrls: MutableSet<String>
+    ) {
+        var socket: MulticastSocket? = null
+        try {
+            val activeSocket = MulticastSocket(InetSocketAddress(iface.address, 0)).apply {
+                reuseAddress = true
+                broadcast = true
+                timeToLive = 4
+                soTimeout = 450
+                try {
+                    networkInterface = iface.networkInterface
+                } catch (_: Exception) {
+                }
+            }
+            socket = activeSocket
+
+            val multicastAddr = InetAddress.getByName("239.255.255.250")
+            val searchTargets = listOf(
+                "ssdp:all",
+                "urn:schemas-upnp-org:device:MediaRenderer:1",
+                "urn:dial-multiscreen-org:service:dial:1"
+            )
+
+            // Her arayüzden 3 kez arka arkaya SSDP M-SEARCH paketi gönder
+            repeat(3) { round ->
+                for (st in searchTargets) {
+                    val query = buildString {
+                        append("M-SEARCH * HTTP/1.1\r\n")
+                        append("HOST: 239.255.255.250:1900\r\n")
+                        append("MAN: \"ssdp:discover\"\r\n")
+                        append("MX: 2\r\n")
+                        append("ST: ")
+                        append(st)
+                        append("\r\n\r\n")
+                    }
+                    val bytes = query.toByteArray(StandardCharsets.UTF_8)
+                    val packet = DatagramPacket(bytes, bytes.size, multicastAddr, 1900)
+                    try {
+                        activeSocket.send(packet)
+                    } catch (_: Exception) {
+                    }
+                }
+                if (round < 2) {
+                    try {
+                        Thread.sleep(150)
+                    } catch (_: InterruptedException) {
+                    }
+                }
+            }
+
+            val startTime = System.currentTimeMillis()
+            val buffer = ByteArray(4096)
+            while (System.currentTimeMillis() - startTime < scanDurationMs) {
+                try {
+                    val responsePacket = DatagramPacket(buffer, buffer.size)
+                    activeSocket.receive(responsePacket)
+                    val responseText = String(
+                        responsePacket.data,
+                        0,
+                        responsePacket.length,
+                        StandardCharsets.UTF_8
+                    )
+                    parseLocationHeader(responseText)?.let { loc ->
+                        locationUrls.add(loc)
+                    }
+                } catch (_: SocketTimeoutException) {
+                } catch (_: Exception) {
+                    break
+                }
+            }
+        } catch (_: Exception) {
+        } finally {
             try {
-                socket.send(packet)
+                socket?.close()
             } catch (_: Exception) {
             }
+        }
+    }
+
+    private suspend fun scanSubnetsTcp(
+        subnetPrefixes: List<String>,
+        localIpStrings: Set<String>,
+        openPortsByIp: ConcurrentHashMap<String, MutableSet<Int>>
+    ) = coroutineScope {
+        val targetPorts = listOf(3000, 3001, 8008, 1400, 8080, 9197)
+        val semaphore = Semaphore(64)
+        val jobs = mutableListOf<kotlinx.coroutines.Deferred<Unit>>()
+
+        for (prefix in subnetPrefixes) {
+            for (host in 1..254) {
+                val ip = "$prefix$host"
+                if (localIpStrings.contains(ip)) continue
+                for (port in targetPorts) {
+                    jobs.add(
+                        async(Dispatchers.IO) {
+                            semaphore.withPermit {
+                                if (isTcpPortOpen(ip, port, 150)) {
+                                    val set = openPortsByIp.computeIfAbsent(ip) {
+                                        ConcurrentHashMap.newKeySet()
+                                    }
+                                    set.add(port)
+                                }
+                            }
+                        }
+                    )
+                }
+            }
+        }
+        jobs.awaitAll()
+    }
+
+    private fun isTcpPortOpen(ip: String, port: Int, timeoutMs: Int): Boolean {
+        var sock: Socket? = null
+        return try {
+            sock = Socket()
+            sock.connect(InetSocketAddress(ip, port), timeoutMs)
+            true
+        } catch (_: Exception) {
+            false
+        } finally {
+            try {
+                sock?.close()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun extractHost(urlString: String): String? {
+        return try {
+            URL(urlString).host
+        } catch (_: Exception) {
+            null
         }
     }
 
@@ -149,16 +363,22 @@ class DlnaManager(private val context: Context) {
         return null
     }
 
-    private fun fetchAndParseDeviceDescription(locationUrl: String): DlnaDevice? {
+    private data class ParsedXmlLocation(
+        val friendlyName: String,
+        val device: DlnaDevice?
+    )
+
+    private fun fetchAndParseLocation(locationUrl: String): ParsedXmlLocation? {
         var conn: HttpURLConnection? = null
         return try {
             conn = (URL(locationUrl).openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
-                connectTimeout = 3000
-                readTimeout = 3000
+                connectTimeout = 2500
+                readTimeout = 2500
             }
             if (conn.responseCode !in 200..299) return null
             val xml = conn.inputStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
+            if (!xml.contains("<")) return null
 
             val factory = DocumentBuilderFactory.newInstance().apply {
                 isNamespaceAware = true
@@ -194,17 +414,21 @@ class DlnaManager(private val context: Context) {
                 }
             }
 
-            if (avControlUrl == null) return null
+            val dlnaDevice = if (avControlUrl != null) {
+                DlnaDevice(
+                    udn = udn,
+                    friendlyName = friendlyName,
+                    locationUrl = locationUrl,
+                    avTransportControlUrl = avControlUrl,
+                    avTransportServiceType = avServiceType,
+                    renderingControlUrl = rcControlUrl,
+                    renderingServiceType = if (rcControlUrl != null) rcServiceType else null
+                )
+            } else {
+                null
+            }
 
-            DlnaDevice(
-                udn = udn,
-                friendlyName = friendlyName,
-                locationUrl = locationUrl,
-                avTransportControlUrl = avControlUrl,
-                avTransportServiceType = avServiceType,
-                renderingControlUrl = rcControlUrl,
-                renderingServiceType = if (rcControlUrl != null) rcServiceType else null
-            )
+            ParsedXmlLocation(friendlyName = friendlyName, device = dlnaDevice)
         } catch (_: Exception) {
             null
         } finally {
@@ -227,6 +451,10 @@ class DlnaManager(private val context: Context) {
 
     suspend fun castVideo(device: DlnaDevice, videoUrl: String, title: String): Result<Unit> =
         withContext(Dispatchers.IO) {
+            if (device.avTransportControlUrl.startsWith("lg-webos://")) {
+                return@withContext castToLgWebOsSsap(device.avTransportControlUrl, videoUrl)
+            }
+
             val isHls = videoUrl.lowercase().contains(".m3u8")
             val protocolInfo = if (isHls) {
                 "http-get:*:application/x-mpegurl:*"
@@ -279,7 +507,215 @@ class DlnaManager(private val context: Context) {
             ).map { }
         }
 
+    private fun castToLgWebOsSsap(controlUrl: String, videoUrl: String): Result<Unit> {
+        val hostPort = controlUrl.removePrefix("lg-webos://")
+        val ip = hostPort.substringBefore(':')
+        val port = hostPort.substringAfter(':', "3000").toIntOrNull() ?: 3000
+        var socket: Socket? = null
+
+        return try {
+            socket = Socket().apply {
+                connect(InetSocketAddress(ip, port), 3000)
+                soTimeout = 8000
+            }
+            val output = socket.getOutputStream()
+            val input = socket.getInputStream()
+
+            val keyBytes = ByteArray(16)
+            SecureRandom().nextBytes(keyBytes)
+            val wsKey = Base64.encodeToString(keyBytes, Base64.NO_WRAP)
+
+            val handshake = buildString {
+                append("GET / HTTP/1.1\r\n")
+                append("Host: $ip:$port\r\n")
+                append("Upgrade: websocket\r\n")
+                append("Connection: Upgrade\r\n")
+                append("Sec-WebSocket-Key: $wsKey\r\n")
+                append("Sec-WebSocket-Version: 13\r\n\r\n")
+            }
+            output.write(handshake.toByteArray(StandardCharsets.UTF_8))
+            output.flush()
+
+            val headerText = readHttpHandshakeHeaders(input)
+            if (!headerText.contains("101")) {
+                return Result.failure(IllegalStateException("LG webOS WebSocket el sıkışması reddedildi"))
+            }
+
+            val prefs = context.getSharedPreferences("lg_webos_keys", Context.MODE_PRIVATE)
+            val savedClientKey = prefs.getString("key_$ip", null)
+
+            val payloadObj = JSONObject().apply {
+                put("forcePairing", false)
+                put("pairingType", "PROMPT")
+                if (!savedClientKey.isNullOrBlank()) {
+                    put("client-key", savedClientKey)
+                }
+                put("manifest", JSONObject().apply {
+                    put("manifestVersion", 1)
+                    put("appVersion", "1.1")
+                    put("signed", JSONObject().apply {
+                        put("created", "20140509")
+                        put("appId", "com.example.webvideocaster")
+                        put("vendorId", "com.lge")
+                    })
+                    put("permissions", org.json.JSONArray().apply {
+                        put("LAUNCH")
+                        put("LAUNCH_WEBAPP")
+                        put("CONTROL_AUDIO")
+                        put("CONTROL_PLAYBACK")
+                    })
+                })
+            }
+
+            val registerMsg = JSONObject().apply {
+                put("type", "register")
+                put("id", "reg_0")
+                put("payload", payloadObj)
+            }.toString()
+
+            sendWsTextFrame(output, registerMsg)
+
+            var registered = false
+            for (step in 0 until 6) {
+                val frame = readWsTextFrame(input) ?: break
+                val json = JSONObject(frame)
+                val type = json.optString("type")
+                if (type == "registered") {
+                    val newKey = json.optJSONObject("payload")?.optString("client-key")
+                    if (!newKey.isNullOrBlank()) {
+                        prefs.edit().putString("key_$ip", newKey).apply()
+                    }
+                    registered = true
+                    break
+                } else if (type == "error") {
+                    return Result.failure(IllegalStateException(json.optString("error", "TV eşleşmeyi reddetti")))
+                }
+            }
+
+            if (!registered) {
+                return Result.failure(IllegalStateException("TV ekranındaki izin penceresini onaylayın"))
+            }
+
+            val openMsg = JSONObject().apply {
+                put("type", "request")
+                put("id", "open_1")
+                put("uri", "ssap://system.launcher/open")
+                put("payload", JSONObject().apply {
+                    put("target", videoUrl)
+                })
+            }.toString()
+
+            sendWsTextFrame(output, openMsg)
+            Result.success(Unit)
+        } catch (e: Exception) {
+            Result.failure(IllegalStateException("LG webOS bağlantısı başarısız: ${e.message}"))
+        } finally {
+            try {
+                socket?.close()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun readHttpHandshakeHeaders(input: InputStream): String {
+        val baos = ByteArrayOutputStream()
+        var state = 0
+        while (true) {
+            val b = input.read()
+            if (b == -1) break
+            baos.write(b)
+            state = when {
+                state == 0 && b == '\r'.code -> 1
+                state == 1 && b == '\n'.code -> 2
+                state == 2 && b == '\r'.code -> 3
+                state == 3 && b == '\n'.code -> 4
+                b == '\r'.code -> 1
+                else -> 0
+            }
+            if (state == 4) break
+        }
+        return baos.toString("UTF-8")
+    }
+
+    private fun sendWsTextFrame(output: OutputStream, text: String) {
+        val payload = text.toByteArray(StandardCharsets.UTF_8)
+        val out = ByteArrayOutputStream()
+        out.write(0x81)
+        when {
+            payload.size <= 125 -> out.write(0x80 or payload.size)
+            payload.size <= 65535 -> {
+                out.write(0x80 or 126)
+                out.write((payload.size shr 8) and 0xFF)
+                out.write(payload.size and 0xFF)
+            }
+            else -> {
+                out.write(0x80 or 127)
+                for (shift in 56 downTo 0 step 8) {
+                    out.write(((payload.size.toLong() shr shift) and 0xFF).toInt())
+                }
+            }
+        }
+        val mask = ByteArray(4)
+        SecureRandom().nextBytes(mask)
+        out.write(mask)
+        for (i in payload.indices) {
+            out.write(payload[i].toInt() xor mask[i % 4].toInt())
+        }
+        output.write(out.toByteArray())
+        output.flush()
+    }
+
+    private fun readWsTextFrame(input: InputStream): String? {
+        val b0 = input.read()
+        if (b0 == -1) return null
+        val b1 = input.read()
+        if (b1 == -1) return null
+        val masked = (b1 and 0x80) != 0
+        var length = (b1 and 0x7F).toLong()
+        if (length == 126L) {
+            val hi = input.read()
+            val lo = input.read()
+            if (hi == -1 || lo == -1) return null
+            length = ((hi shl 8) or lo).toLong()
+        } else if (length == 127L) {
+            length = 0L
+            for (i in 0 until 8) {
+                val b = input.read()
+                if (b == -1) return null
+                length = (length shl 8) or (b.toLong() and 0xFFL)
+            }
+        }
+        val mask = if (masked) {
+            ByteArray(4).also { m ->
+                for (i in 0 until 4) {
+                    val b = input.read()
+                    if (b == -1) return null
+                    m[i] = b.toByte()
+                }
+            }
+        } else {
+            null
+        }
+        val safeLen = length.toInt().coerceAtMost(65536)
+        val data = ByteArray(safeLen)
+        var readTotal = 0
+        while (readTotal < safeLen) {
+            val r = input.read(data, readTotal, safeLen - readTotal)
+            if (r == -1) break
+            readTotal += r
+        }
+        if (mask != null) {
+            for (i in 0 until readTotal) {
+                data[i] = (data[i].toInt() xor mask[i % 4].toInt()).toByte()
+            }
+        }
+        return String(data, 0, readTotal, StandardCharsets.UTF_8)
+    }
+
     suspend fun play(device: DlnaDevice): Result<Unit> = withContext(Dispatchers.IO) {
+        if (device.avTransportControlUrl.startsWith("lg-webos://")) {
+            return@withContext Result.success(Unit)
+        }
         val body = buildSoapEnvelope(
             device.avTransportServiceType,
             "Play",
@@ -289,6 +725,9 @@ class DlnaManager(private val context: Context) {
     }
 
     suspend fun pause(device: DlnaDevice): Result<Unit> = withContext(Dispatchers.IO) {
+        if (device.avTransportControlUrl.startsWith("lg-webos://")) {
+            return@withContext Result.success(Unit)
+        }
         val body = buildSoapEnvelope(
             device.avTransportServiceType,
             "Pause",
@@ -298,6 +737,9 @@ class DlnaManager(private val context: Context) {
     }
 
     suspend fun stop(device: DlnaDevice): Result<Unit> = withContext(Dispatchers.IO) {
+        if (device.avTransportControlUrl.startsWith("lg-webos://")) {
+            return@withContext Result.success(Unit)
+        }
         val body = buildSoapEnvelope(
             device.avTransportServiceType,
             "Stop",
@@ -308,6 +750,9 @@ class DlnaManager(private val context: Context) {
 
     suspend fun seekDelta(device: DlnaDevice, deltaSeconds: Int): Result<Unit> =
         withContext(Dispatchers.IO) {
+            if (device.avTransportControlUrl.startsWith("lg-webos://")) {
+                return@withContext Result.success(Unit)
+            }
             val posBody = buildSoapEnvelope(
                 device.avTransportServiceType,
                 "GetPositionInfo",
