@@ -1,0 +1,37 @@
+name: Build Android APK
+
+on:
+  push:
+    branches: [ "main", "master" ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Proje dosyalarını indir
+        uses: actions/checkout@v4
+
+      - name: Java 17 kurulumu
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Android SDK kurulumu
+        uses: android-actions/setup-android@v3
+
+      - name: Gradle 8.14.3 kurulumu
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.14.3'
+
+      - name: APK Derle (Debug)
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - name: Üretilen APK dosyasını yükle
+        uses: actions/upload-artifact@v4
+        with:
+          name: WebVideoCaster-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
